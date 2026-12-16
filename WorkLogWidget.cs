@@ -147,6 +147,15 @@ public class WorkLogWidget : Form
         public string Stage = "";
     }
 
+    // 节点事件（阶段内的重要事项点，只有一个时间点）
+    private class NodeEvent
+    {
+        public string Node = "";
+        public string Time = "";     // yyyy-MM-dd 或 yyyy-MM-dd HH:mm
+        public bool Locked = false;  // 时间是否锁定
+    }
+    private readonly Dictionary<string, List<NodeEvent>> nodeHistory = new Dictionary<string, List<NodeEvent>>();
+
     // 甘特图配色：现代、柔和、彼此可区分
     private static readonly Color[] GanttPalette = new Color[]
     {
@@ -180,7 +189,13 @@ public class WorkLogWidget : Form
     private Panel kanbanBody;
     private Label tabKanbanLabel;
     private Font kanbanBigFont;
+    private Panel timelinePage;
+    private Panel timelineBody;
+    private Label tabTimelineLabel;
+    private ComboBox timelineFilterBox;
+    private bool timelineLoading;
     private string StageHistoryFile { get { return Path.Combine(BaseDir, "stage_history.txt"); } }
+    private string NodeHistoryFile { get { return Path.Combine(BaseDir, "node_history.txt"); } }
 
     private System.Windows.Forms.Timer saveTimer;
     private System.Windows.Forms.Timer tickTimer;
@@ -254,6 +269,7 @@ public class WorkLogWidget : Form
         LoadLabelLists();
         LoadProjectMeta();
         LoadStageHistory();
+        LoadNodeHistory();
         RefreshStageLogExcel();
         BuildSlotList();
         Directory.CreateDirectory(RecordsDir);
@@ -1657,6 +1673,13 @@ public class WorkLogWidget : Form
         kanbanPage.Visible = false;
         BuildKanbanPage();
 
+        // 时间线编辑页容器
+        timelinePage = new Panel();
+        timelinePage.Dock = DockStyle.Fill;
+        timelinePage.BackColor = C_Sub;
+        timelinePage.Visible = false;
+        BuildTimelinePage();
+
         // 最左侧竖排页面切换栏
         railPanel = new Panel();
         railPanel.Dock = DockStyle.Left;
@@ -1670,6 +1693,7 @@ public class WorkLogWidget : Form
         BuildRailTabs();
 
         // 先加填充页、最后加左侧栏，保证 Docked 顺序正确
+        this.Controls.Add(timelinePage);
         this.Controls.Add(kanbanPage);
         this.Controls.Add(projPage);
         this.Controls.Add(logPage);
@@ -3287,9 +3311,11 @@ public class WorkLogWidget : Form
     {
         tabLogLabel = MakeRailTab("工作记录", 0);
         tabProjLabel = MakeRailTab("项目管理", 1);
-        tabKanbanLabel = MakeRailTab("看板", 2);
-        // Dock=Top：后添加的排在最上，所以先加"看板"、"项目管理"，最后加"工作记录"
+        tabTimelineLabel = MakeRailTab("时间线", 2);
+        tabKanbanLabel = MakeRailTab("看板", 3);
+        // Dock=Top：后添加的排在最上
         railPanel.Controls.Add(tabKanbanLabel);
+        railPanel.Controls.Add(tabTimelineLabel);
         railPanel.Controls.Add(tabProjLabel);
         railPanel.Controls.Add(tabLogLabel);
     }
@@ -3316,12 +3342,15 @@ public class WorkLogWidget : Form
         currentPage = idx;
         if (logPage != null) logPage.Visible = (idx == 0);
         if (projPage != null) projPage.Visible = (idx == 1);
-        if (kanbanPage != null) kanbanPage.Visible = (idx == 2);
+        if (timelinePage != null) timelinePage.Visible = (idx == 2);
+        if (kanbanPage != null) kanbanPage.Visible = (idx == 3);
         StyleRailTab(tabLogLabel, idx == 0);
         StyleRailTab(tabProjLabel, idx == 1);
-        StyleRailTab(tabKanbanLabel, idx == 2);
+        StyleRailTab(tabTimelineLabel, idx == 2);
+        StyleRailTab(tabKanbanLabel, idx == 3);
         if (idx == 1 && projDirty) RefreshProjectPage();
-        if (idx == 2) RefreshKanbanPage();
+        if (idx == 3) RefreshKanbanPage();
+        if (idx == 2) RefreshTimelinePage();
     }
 
     private void StyleRailTab(Label lb, bool active)
@@ -3824,6 +3853,374 @@ public class WorkLogWidget : Form
         return card;
     }
 
+    // ==================== 时间线编辑页 ====================
+    private void BuildTimelinePage()
+    {
+        int barH = headerFont.Height + 14;
+
+        Panel topBar = new Panel();
+        topBar.Dock = DockStyle.Top;
+        topBar.Height = barH;
+        topBar.BackColor = C_Bar;
+        topBar.MouseDown += DragStart;
+        topBar.Paint += delegate (object s, PaintEventArgs e)
+        {
+            using (Pen p = new Pen(C_Line))
+                e.Graphics.DrawLine(p, 0, topBar.Height - 1, topBar.Width, topBar.Height - 1);
+        };
+
+        Label title = new Label();
+        title.Text = "时间线编辑";
+        title.Font = headerFont;
+        title.ForeColor = C_Text;
+        title.BackColor = Color.Transparent;
+        title.UseCompatibleTextRendering = false;
+        title.TextAlign = ContentAlignment.MiddleLeft;
+        title.Dock = DockStyle.Left;
+        title.Width = TextRenderer.MeasureText(title.Text, headerFont).Width + Ds(30);
+        title.Padding = new Padding(Ds(14), 0, 0, 0);
+        topBar.Controls.Add(title);
+
+        Button closeBtn = new Button();
+        closeBtn.Text = "×";
+        closeBtn.Width = 34;
+        closeBtn.Dock = DockStyle.Right;
+        closeBtn.FlatStyle = FlatStyle.Flat;
+        closeBtn.FlatAppearance.BorderSize = 0;
+        closeBtn.BackColor = C_Bar;
+        closeBtn.ForeColor = C_TextSub;
+        closeBtn.Font = closeBtnFont;
+        closeBtn.Click += delegate { this.Close(); };
+
+        timelineFilterBox = new ComboBox();
+        timelineFilterBox.DropDownStyle = ComboBoxStyle.DropDownList;
+        timelineFilterBox.FlatStyle = FlatStyle.Flat;
+        timelineFilterBox.Font = slotFont;
+        timelineFilterBox.Width = Ds(150);
+        timelineFilterBox.Dock = DockStyle.Right;
+        timelineFilterBox.SelectedIndexChanged += delegate { RefreshTimelinePage(); };
+
+        topBar.Controls.Add(title);
+        topBar.Controls.Add(timelineFilterBox);
+        topBar.Controls.Add(closeBtn);
+
+        timelineBody = new Panel();
+        timelineBody.Dock = DockStyle.Fill;
+        timelineBody.AutoScroll = true;
+        timelineBody.BackColor = C_Sub;
+
+        timelinePage.Controls.Add(timelineBody);
+        timelinePage.Controls.Add(topBar);
+    }
+
+    private void RefreshTimelinePage()
+    {
+        if (timelineBody == null || timelineFilterBox == null) return;
+        if (timelineLoading) return;
+        timelineLoading = true;
+        try
+        {
+            timelineBody.Controls.Clear();
+
+            string cur = timelineFilterBox.SelectedItem as string;
+            timelineFilterBox.Items.Clear();
+            foreach (string pr in projects) timelineFilterBox.Items.Add(pr);
+            // 默认选中第一个项目，保留上次选中
+            if (cur != null && timelineFilterBox.Items.Contains(cur))
+                timelineFilterBox.SelectedItem = cur;
+            else if (timelineFilterBox.Items.Count > 0)
+                timelineFilterBox.SelectedIndex = 0;
+
+            string filter = timelineFilterBox.SelectedItem as string;
+            if (string.IsNullOrEmpty(filter)) { timelineLoading = false; return; }
+
+            int ctrlH = slotFont.Height + 8;
+            int rowGap = 8;
+            int x0 = 16;
+            int stageColX = x0;
+            int stageColW = 210;
+            int startColX = stageColX + stageColW + 12;
+            int startColW = 175;
+            int endColX = startColX + startColW + 12;
+            int endColW = 175;
+            int y = 8;
+
+            Label hint = new Label();
+            hint.Text = "编辑各阶段起止时间，改动会同步到甘特图与导出。";
+            hint.Font = slotFont;
+            hint.ForeColor = C_TextSub;
+            hint.BackColor = Color.Transparent;
+            hint.UseCompatibleTextRendering = false;
+            hint.TextAlign = ContentAlignment.MiddleLeft;
+            hint.Bounds = new Rectangle(x0, y, 600, ctrlH);
+            timelineBody.Controls.Add(hint);
+            y += ctrlH + 6;
+
+            Label hStage = MakeFieldLabel("阶段", stageColX, y, stageColW, ctrlH);
+            Label hStart = MakeFieldLabel("开始时间", startColX, y, startColW, ctrlH);
+            Label hEnd = MakeFieldLabel("结束时间", endColX, y, endColW, ctrlH);
+            timelineBody.Controls.Add(hStage);
+            timelineBody.Controls.Add(hStart);
+            timelineBody.Controls.Add(hEnd);
+            y += ctrlH + 6;
+
+            bool any = false;
+            foreach (string pr in projects)
+            {
+                if (filter != null && pr != filter) continue;
+                List<StageEvent> hist;
+                bool hasStage = stageHistory.TryGetValue(pr, out hist) && hist.Count > 0;
+                List<NodeEvent> nodes;
+                bool hasNode = nodeHistory.TryGetValue(pr, out nodes) && nodes.Count > 0;
+                if (!hasStage && !hasNode) continue;
+                any = true;
+
+                Label prLb = new Label();
+                prLb.Text = "▍" + pr;
+                prLb.Font = slotFontBold;
+                prLb.ForeColor = C_AccentText;
+                prLb.BackColor = Color.Transparent;
+                prLb.UseCompatibleTextRendering = false;
+                prLb.TextAlign = ContentAlignment.MiddleLeft;
+                prLb.Bounds = new Rectangle(x0, y, 600, ctrlH + 4);
+                timelineBody.Controls.Add(prLb);
+                y += ctrlH + 10;
+
+                // 阶段
+                if (hasStage)
+                {
+                    List<StageEvent> sorted = new List<StageEvent>(hist);
+                    sorted.Sort(delegate (StageEvent a, StageEvent b) { return String.CompareOrdinal(a.Start, b.Start); });
+                    foreach (StageEvent ev in sorted)
+                    {
+                        StageEvent captured = ev;
+                        Label stLb = MakeFieldLabel(string.IsNullOrEmpty(ev.Stage) ? "(未命名)" : ev.Stage, stageColX, y, stageColW, ctrlH);
+                        stLb.ForeColor = C_Text;
+                        DateTimePicker sDp = MakeDateTimePicker(startColX, y, startColW, ctrlH, ev.Start,
+                            delegate (string v) { captured.Start = v; SaveStageHistory(); RefreshStageLogExcel(); });
+                        DateTimePicker eDp = MakeDateTimePicker(endColX, y, endColW, ctrlH, ev.End,
+                            delegate (string v) { captured.End = v; SaveStageHistory(); RefreshStageLogExcel(); });
+                        // 删除阶段
+                        Button stDel = new Button();
+                        stDel.Text = "✕";
+                        stDel.Bounds = new Rectangle(endColX + endColW + 8, y, 28, ctrlH);
+                        stDel.FlatStyle = FlatStyle.Flat;
+                        stDel.FlatAppearance.BorderSize = 0;
+                        stDel.BackColor = Color.Transparent;
+                        stDel.ForeColor = C_TextSub;
+                        stDel.Font = closeBtnFont;
+                        stDel.TextAlign = ContentAlignment.MiddleCenter;
+                        stDel.UseCompatibleTextRendering = true;
+                        string capturedPrDel = pr;
+                        stDel.Click += delegate
+                        {
+                            List<StageEvent> sh;
+                            if (stageHistory.TryGetValue(capturedPrDel, out sh))
+                            {
+                                sh.Remove(captured);
+                                if (sh.Count == 0) stageHistory.Remove(capturedPrDel);
+                            }
+                            SaveStageHistory();
+                            RefreshStageLogExcel();
+                            RefreshTimelinePage();
+                        };
+                        timelineBody.Controls.Add(stLb);
+                        timelineBody.Controls.Add(sDp);
+                        timelineBody.Controls.Add(eDp);
+                        timelineBody.Controls.Add(stDel);
+                        y += ctrlH + rowGap;
+                    }
+                }
+
+                // 节点
+                if (hasNode)
+                {
+                    y += 4;
+                    Label nHdr = new Label();
+                    nHdr.Text = "  节点事项";
+                    nHdr.Font = slotFont;
+                    nHdr.ForeColor = C_TextSub;
+                    nHdr.BackColor = Color.Transparent;
+                    nHdr.UseCompatibleTextRendering = false;
+                    nHdr.TextAlign = ContentAlignment.MiddleLeft;
+                    nHdr.Bounds = new Rectangle(stageColX, y, stageColW, ctrlH);
+                    timelineBody.Controls.Add(nHdr);
+                    y += ctrlH + 4;
+
+                    int nodeNameW = stageColW;
+                    int nodeTimeW = startColW;
+                    int nodeDelW = 28;
+
+                    List<NodeEvent> nodeList = new List<NodeEvent>(nodes);
+                    nodeList.Sort(delegate (NodeEvent a, NodeEvent b)
+                    {
+                        DateTime da = DateTime.MinValue, db = DateTime.MinValue;
+                        bool pa = !string.IsNullOrEmpty(a.Time) && DateTime.TryParse(a.Time, out da);
+                        bool pb = !string.IsNullOrEmpty(b.Time) && DateTime.TryParse(b.Time, out db);
+                        if (pa && pb) return da.CompareTo(db);
+                        if (!pa && !pb) return 0;
+                        return pa ? -1 : 1; // 有时间在前
+                    });
+                    foreach (NodeEvent ne in nodeList)
+                    {
+                        NodeEvent captured = ne;
+                        ComboBox nCb = new ComboBox();
+                        nCb.Bounds = new Rectangle(stageColX, y, nodeNameW, ctrlH);
+                        nCb.DropDownStyle = ComboBoxStyle.DropDown;
+                        nCb.FlatStyle = FlatStyle.Flat;
+                        nCb.Font = slotFont;
+                        nCb.BackColor = Color.White;
+                        nCb.ForeColor = C_Text;
+                        nCb.AutoCompleteMode = AutoCompleteMode.SuggestAppend;
+                        nCb.AutoCompleteSource = AutoCompleteSource.ListItems;
+                        RefreshNodeComboItems(nCb, ne.Node);
+                        nCb.SelectedIndexChanged += delegate
+                        {
+                            string v = nCb.Text.Trim();
+                            captured.Node = v;
+                            SaveNodeHistory();
+                        };
+                        nCb.Leave += delegate
+                        {
+                            string v = nCb.Text.Trim();
+                            if (v.Length > 0 && !nodeLabels.Contains(v))
+                            {
+                                nodeLabels.Add(v);
+                                SaveOneLabelList(NodeLabelsFile, nodeLabels);
+                                RefreshNodeComboItems(nCb, v);
+                            }
+                            captured.Node = v;
+                            SaveNodeHistory();
+                        };
+
+                        DateTimePicker nDp = MakeDateTimePicker(startColX, y, nodeTimeW, ctrlH, ne.Time,
+                            delegate (string v) { captured.Time = v; SaveNodeHistory(); });
+
+                        // 锁定图标（自绘，点击切换）
+                        int lockW = 20;
+                        Panel lockPanel = new Panel();
+                        lockPanel.Bounds = new Rectangle(startColX + nodeTimeW + 8, y + (ctrlH - lockW) / 2, lockW, lockW);
+                        lockPanel.BackColor = Color.Transparent;
+                        lockPanel.Cursor = Cursors.Hand;
+                        bool nodeLocked = ne.Locked;
+                        lockPanel.Paint += delegate (object ps, PaintEventArgs pe)
+                        {
+                            pe.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                            int w = lockPanel.Width, h = lockPanel.Height;
+                            Color c = nodeLocked ? C_Accent : C_TextSub;
+                            using (Pen p = new Pen(c, 1.5f))
+                            using (SolidBrush b = new SolidBrush(nodeLocked ? c : Color.Transparent))
+                            {
+                                // 锁体（下方矩形，圆角）
+                                int bx = 3, by = 8, bw = w - 6, bh = h - 8;
+                                Rectangle body = new Rectangle(bx, by, bw, bh);
+                                using (GraphicsPath gp = RoundedRect(bx, by, bw, bh, 3))
+                                    pe.Graphics.FillPath(b, gp);
+                                using (GraphicsPath gp = RoundedRect(bx, by, bw, bh, 3))
+                                    pe.Graphics.DrawPath(p, gp);
+                                // 锁环（上方弧形）
+                                pe.Graphics.DrawArc(p, bx + 1, 3, bw - 2, 12, 180, 180);
+                                // 钥匙孔
+                                if (!nodeLocked)
+                                {
+                                    using (Pen kp = new Pen(c, 1f))
+                                    {
+                                        pe.Graphics.DrawEllipse(kp, bx + bw / 2 - 2, by + 3, 4, 4);
+                                        pe.Graphics.DrawLine(kp, bx + bw / 2, by + 7, bx + bw / 2, by + bh - 3);
+                                    }
+                                }
+                            }
+                        };
+                        lockPanel.Click += delegate
+                        {
+                            nodeLocked = !nodeLocked;
+                            captured.Locked = nodeLocked;
+                            nDp.Enabled = !nodeLocked;
+                            lockPanel.Invalidate();
+                            SaveNodeHistory();
+                        };
+                        nDp.Enabled = !ne.Locked;
+
+                        // 删除
+                        Button nDel = new Button();
+                        nDel.Text = "✕";
+                        nDel.Bounds = new Rectangle(lockPanel.Bounds.Right + 4, y, nodeDelW, ctrlH);
+                        nDel.FlatStyle = FlatStyle.Flat;
+                        nDel.FlatAppearance.BorderSize = 0;
+                        nDel.BackColor = Color.Transparent;
+                        nDel.ForeColor = C_TextSub;
+                        nDel.Font = closeBtnFont;
+                        nDel.TextAlign = ContentAlignment.MiddleCenter;
+                        nDel.UseCompatibleTextRendering = true;
+                        string capturedPr = pr;
+                        nDel.Click += delegate
+                        {
+                            List<NodeEvent> nds;
+                            if (nodeHistory.TryGetValue(capturedPr, out nds))
+                            {
+                                nds.Remove(captured);
+                                if (nds.Count == 0) nodeHistory.Remove(capturedPr);
+                            }
+                            SaveNodeHistory();
+                            RefreshTimelinePage();
+                        };
+
+                        timelineBody.Controls.Add(nCb);
+                        timelineBody.Controls.Add(nDp);
+                        timelineBody.Controls.Add(lockPanel);
+                        timelineBody.Controls.Add(nDel);
+                        y += ctrlH + rowGap;
+                    }
+                }
+
+                // 添加节点按钮
+                {
+                    Button addNodeBtn = new Button();
+                    addNodeBtn.Text = "+ 添加节点";
+                    addNodeBtn.FlatStyle = FlatStyle.Flat;
+                    addNodeBtn.FlatAppearance.BorderSize = 0;
+                    addNodeBtn.BackColor = C_Accent;
+                    addNodeBtn.ForeColor = Color.White;
+                    addNodeBtn.Font = slotFont;
+                    addNodeBtn.TextAlign = ContentAlignment.MiddleCenter;
+                    addNodeBtn.UseCompatibleTextRendering = true;
+                    addNodeBtn.AutoSize = true;
+                    addNodeBtn.Bounds = new Rectangle(stageColX, y, 110, ctrlH);
+                    string capturedPr = pr;
+                    addNodeBtn.Click += delegate
+                    {
+                        List<NodeEvent> nds;
+                        if (!nodeHistory.TryGetValue(capturedPr, out nds))
+                        {
+                            nds = new List<NodeEvent>();
+                            nodeHistory[capturedPr] = nds;
+                        }
+                        nds.Add(new NodeEvent { Node = "", Time = DateTime.Now.ToString("yyyy-MM-dd HH:mm") });
+                        SaveNodeHistory();
+                        RefreshTimelinePage();
+                    };
+                    timelineBody.Controls.Add(addNodeBtn);
+                    y += ctrlH + 8;
+                }
+                y += 8;
+            }
+
+            if (!any)
+            {
+                Label empty = new Label();
+                empty.Text = "暂无时间线数据。请先在「项目管理」中切换阶段以生成时间线。";
+                empty.Font = slotFont;
+                empty.ForeColor = C_TextSub;
+                empty.BackColor = Color.Transparent;
+                empty.UseCompatibleTextRendering = false;
+                empty.TextAlign = ContentAlignment.MiddleLeft;
+                empty.Bounds = new Rectangle(x0, y, 600, ctrlH);
+                timelineBody.Controls.Add(empty);
+            }
+        }
+        finally { timelineLoading = false; }
+    }
+
     // ---------- 甘特图生成 ----------
     private static DateTime ParseDateSafe(string s, DateTime fallback)
     {
@@ -3837,6 +4234,7 @@ public class WorkLogWidget : Form
         DateTime today = DateTime.Now.Date;
         List<string> rowProjects = new List<string>();
         List<List<GanttSeg>> rowSegs = new List<List<GanttSeg>>();
+        List<List<NodeEvent>> rowNodes = new List<List<NodeEvent>>();
 
         foreach (string pr in projects)
         {
@@ -3872,6 +4270,9 @@ public class WorkLogWidget : Form
             if (segs.Count == 0) continue;
             rowProjects.Add(pr);
             rowSegs.Add(segs);
+            List<NodeEvent> rn;
+            if (!nodeHistory.TryGetValue(pr, out rn)) rn = new List<NodeEvent>();
+            rowNodes.Add(rn);
         }
 
         if (rowProjects.Count == 0)
@@ -4026,6 +4427,25 @@ public class WorkLogWidget : Form
                             if (segLblX < x1) segLblX = x1;
                             g.DrawString(segLbl, mf, Brushes.Black, segLblX, y + 27);
                         }
+
+                        // 节点：空心圆点
+                        List<NodeEvent> rn = rowNodes[r];
+                        if (rn.Count > 0)
+                        {
+                            using (Pen nodePen = new Pen(Color.FromArgb(80, 80, 80), 2f))
+                            {
+                                foreach (NodeEvent ne in rn)
+                                {
+                                    DateTime nt;
+                                    if (string.IsNullOrEmpty(ne.Time) || !DateTime.TryParse(ne.Time, out nt)) continue;
+                                    int nx = chartX0 + (int)Math.Round((nt - minD).TotalDays * dayW);
+                                    if (nx < chartX0 - 3 || nx > chartX0 + chartW + 3) continue;
+                                    int nr = 5;
+                                    g.DrawEllipse(nodePen, nx - nr, y + 12, nr * 2, nr * 2);
+                                }
+                            }
+                        }
+
                         g.DrawLine(gridPen, padX, y + rowH, width - padX, y + rowH);
                     }
 
@@ -4634,7 +5054,7 @@ public class WorkLogWidget : Form
         CheckBox startLock = null;
         CheckBox endLock = null;
 
-        // 第一行：当前阶段 | 节点时间
+        // 第一行：当前阶段 | 结题情况
         int ry = headH + 2;
         Label sLabel = MakeFieldLabel("当前阶段", col1LabelX, ry, labelW, ctrlH);
         ComboBox stageCb = MakeLabelCombo(col1CtrlX, ry, leftCtrlW, ctrlH, stageLabels, meta.Stage,
@@ -4653,11 +5073,18 @@ public class WorkLogWidget : Form
                 if (startLock != null) { startLock.Checked = (ev != null && ev.StartLock); startDp.Enabled = !startLock.Checked; }
                 if (endLock != null) { endLock.Checked = (ev != null && ev.EndLock); endDp.Enabled = !endLock.Checked; }
             });
-        Label tLabel = MakeFieldLabel("节点时间", col2LabelX, ry, labelW, ctrlH);
-        DateTimePicker nodeDp = MakeDatePicker(col2CtrlX, ry, rightCtrlW, ctrlH, meta.NodeTime,
-            delegate (string v) { meta.NodeTime = v; SaveProjectMeta(); });
+        Label cLabel = MakeFieldLabel("结题情况", col2LabelX, ry, labelW, ctrlH);
+        ComboBox conclCb = MakeLabelCombo(col2CtrlX, ry, rightCtrlW, ctrlH,
+            conclusionLabels, meta.Conclusion,
+            delegate (string v)
+            {
+                meta.Conclusion = v;
+                // 结题时把当前日期记为结束时间；解除结题则清空
+                meta.StageEnd = IsArchived(meta) ? DateTime.Now.ToString("yyyy-MM-dd") : "";
+                SaveProjectMeta();
+            });
         card.Controls.Add(sLabel); card.Controls.Add(stageCb);
-        card.Controls.Add(tLabel); card.Controls.Add(nodeDp);
+        card.Controls.Add(cLabel); card.Controls.Add(conclCb);
         ry += ctrlH + rowGap;
 
         // 第二行：开始 | 结束（阶段起止时间，带锁定勾选）
@@ -4690,22 +5117,84 @@ public class WorkLogWidget : Form
         card.Controls.Add(seLabel); card.Controls.Add(endLock); card.Controls.Add(endDp);
         ry += ctrlH + rowGap;
 
-        // 第三行：下个节点 | 结题情况
-        Label nLabel = MakeFieldLabel("下个节点", col1LabelX, ry, labelW, ctrlH);
-        ComboBox nodeCb = MakeLabelCombo(col1CtrlX, ry, leftCtrlW, ctrlH, nodeLabels, meta.Node,
-            delegate (string v) { meta.Node = v; SaveProjectMeta(); });
-        Label cLabel = MakeFieldLabel("结题情况", col2LabelX, ry, labelW, ctrlH);
-        ComboBox conclCb = MakeLabelCombo(col2CtrlX, ry, rightCtrlW, ctrlH,
-            conclusionLabels, meta.Conclusion,
-            delegate (string v)
+        // 第三行：节点录入 | 节点时间（勾选后记录到节点历史）
+        Label nLabel = MakeFieldLabel("节点录入", col1LabelX, ry, labelW, ctrlH);
+        int nodeBtnW = Ds(24);
+        int nodeCbW = leftCtrlW - nodeBtnW - 4;
+        ComboBox nodeCb = new ComboBox();
+        nodeCb.Bounds = new Rectangle(col1CtrlX, ry, nodeCbW, ctrlH);
+        nodeCb.DropDownStyle = ComboBoxStyle.DropDown;
+        nodeCb.FlatStyle = FlatStyle.Flat;
+        nodeCb.Font = slotFont;
+        nodeCb.BackColor = Color.White;
+        nodeCb.ForeColor = C_Text;
+        nodeCb.AutoCompleteMode = AutoCompleteMode.SuggestAppend;
+        nodeCb.AutoCompleteSource = AutoCompleteSource.ListItems;
+        RefreshNodeComboItems(nodeCb, meta.Node);
+        nodeCb.SelectedIndexChanged += delegate
+        {
+            string v = nodeCb.Text.Trim();
+            meta.Node = v;
+            SaveProjectMeta();
+        };
+        nodeCb.Leave += delegate
+        {
+            string v = nodeCb.Text.Trim();
+            if (v.Length > 0 && !nodeLabels.Contains(v))
             {
-                meta.Conclusion = v;
-                // 结题时把当前日期记为结束时间；解除结题则清空
-                meta.StageEnd = IsArchived(meta) ? DateTime.Now.ToString("yyyy-MM-dd") : "";
-                SaveProjectMeta();
-            });
-        card.Controls.Add(nLabel); card.Controls.Add(nodeCb);
-        card.Controls.Add(cLabel); card.Controls.Add(conclCb);
+                nodeLabels.Add(v);
+                SaveOneLabelList(NodeLabelsFile, nodeLabels);
+                RefreshNodeComboItems(nodeCb, v);
+            }
+            meta.Node = v;
+            SaveProjectMeta();
+        };
+        Button nodeAddBtn = new Button();
+        nodeAddBtn.Text = "+";
+        nodeAddBtn.Bounds = new Rectangle(col1CtrlX + nodeCbW + 4, ry, nodeBtnW, ctrlH);
+        nodeAddBtn.FlatStyle = FlatStyle.Flat;
+        nodeAddBtn.FlatAppearance.BorderSize = 0;
+        nodeAddBtn.BackColor = C_Accent;
+        nodeAddBtn.ForeColor = Color.White;
+        nodeAddBtn.Font = closeBtnFont;
+        nodeAddBtn.TextAlign = ContentAlignment.MiddleCenter;
+        nodeAddBtn.UseCompatibleTextRendering = true;
+        nodeAddBtn.Click += delegate
+        {
+            string v = nodeCb.Text.Trim();
+            if (v.Length > 0 && !nodeLabels.Contains(v))
+            {
+                nodeLabels.Add(v);
+                SaveOneLabelList(NodeLabelsFile, nodeLabels);
+                RefreshNodeComboItems(nodeCb, v);
+            }
+        };
+
+        Label tLabel = MakeFieldLabel("节点时间", col2LabelX, ry, labelW, ctrlH);
+        CheckBox nodeLock = MakeLockBox(col2CtrlX, ry, ctrlH);
+        DateTimePicker nodeDp = MakeDatePicker(col2CtrlX + lockW + lockGap, ry, rightCtrlW - lockW - lockGap, ctrlH, meta.NodeTime,
+            delegate (string v) { meta.NodeTime = v; SaveProjectMeta(); });
+        // 复选框勾选时记录/更新节点，取消勾选时删除节点记录
+        nodeLock.CheckedChanged += delegate
+        {
+            if (nodeLock.Checked)
+            {
+                string nodeName = nodeCb.Text.Trim();
+                if (nodeName.Length == 0) { nodeLock.Checked = false; return; }
+                string nodeTime = meta.NodeTime;
+                if (string.IsNullOrEmpty(nodeTime)) nodeTime = DateTime.Now.ToString("yyyy-MM-dd");
+                AddOrUpdateNodeEvent(name, nodeName, nodeTime);
+            }
+            else
+            {
+                RemoveNodeEvent(name, nodeCb.Text.Trim());
+            }
+        };
+        // 初始化勾选状态：检查是否已有该节点的记录且时间匹配
+        nodeLock.Checked = HasNodeRecord(name, meta.Node, meta.NodeTime);
+
+        card.Controls.Add(nLabel); card.Controls.Add(nodeCb); card.Controls.Add(nodeAddBtn);
+        card.Controls.Add(tLabel); card.Controls.Add(nodeLock); card.Controls.Add(nodeDp);
 
         card.Height = ry + ctrlH + 10;
 
@@ -4720,7 +5209,9 @@ public class WorkLogWidget : Form
             foreach (Label lb in fieldLabels) lb.ForeColor = arch ? Color.FromArgb(178, 182, 188) : C_TextSub;
             stageCb.Enabled = !arch;
             nodeCb.Enabled = !arch;
+            nodeAddBtn.Enabled = !arch;
             nodeDp.Enabled = !arch;
+            nodeLock.Enabled = !arch;
             startDp.Enabled = !arch;
             endDp.Enabled = !arch;
         };
@@ -5141,6 +5632,116 @@ public class WorkLogWidget : Form
             File.WriteAllText(StageHistoryFile, sb.ToString(), new UTF8Encoding(true));
         }
         catch { }
+    }
+
+    // ---------- 节点历史：读写 ----------
+    private void LoadNodeHistory()
+    {
+        nodeHistory.Clear();
+        if (!File.Exists(NodeHistoryFile)) return;
+        try
+        {
+            foreach (string raw in File.ReadAllLines(NodeHistoryFile, Encoding.UTF8))
+            {
+                if (raw.Length == 0) continue;
+                string[] p = raw.Split('\t');
+                if (p.Length < 2 || p[0].Length == 0) continue;
+                List<NodeEvent> list;
+                if (!nodeHistory.TryGetValue(p[0], out list))
+                {
+                    list = new List<NodeEvent>();
+                    nodeHistory[p[0]] = list;
+                }
+                string nodeName = p.Length >= 2 ? p[1] : "";
+                string time = p.Length >= 3 ? p[2] : "";
+                bool locked = p.Length >= 4 && p[3] == "1";
+                list.Add(new NodeEvent { Node = nodeName, Time = time, Locked = locked });
+            }
+        }
+        catch { }
+    }
+
+    private void SaveNodeHistory()
+    {
+        try
+        {
+            StringBuilder sb = new StringBuilder();
+            foreach (KeyValuePair<string, List<NodeEvent>> kv in nodeHistory)
+            {
+                foreach (NodeEvent e in kv.Value)
+                    sb.Append(SanitizeField(kv.Key)).Append('\t')
+                      .Append(SanitizeField(e.Node)).Append('\t')
+                      .Append(SanitizeField(e.Time)).Append('\t')
+                      .Append(e.Locked ? "1" : "0").Append("\r\n");
+            }
+            File.WriteAllText(NodeHistoryFile, sb.ToString(), new UTF8Encoding(true));
+        }
+        catch { }
+    }
+
+    // 刷新节点下拉列表项
+    private void RefreshNodeComboItems(ComboBox cb, string selected)
+    {
+        cb.BeginUpdate();
+        cb.Items.Clear();
+        cb.Items.Add("");
+        foreach (string o in nodeLabels) if (!cb.Items.Contains(o)) cb.Items.Add(o);
+        if (selected != null && selected.Length > 0)
+        {
+            if (!cb.Items.Contains(selected)) cb.Items.Add(selected);
+            cb.SelectedItem = selected;
+        }
+        else cb.SelectedIndex = 0;
+        cb.EndUpdate();
+    }
+
+    // 添加或更新节点事件记录
+    private void AddOrUpdateNodeEvent(string name, string nodeName, string nodeTime)
+    {
+        List<NodeEvent> list;
+        if (!nodeHistory.TryGetValue(name, out list))
+        {
+            list = new List<NodeEvent>();
+            nodeHistory[name] = list;
+        }
+        // 查找同名节点
+        NodeEvent existing = null;
+        foreach (NodeEvent ne in list)
+        {
+            if (ne.Node == nodeName) { existing = ne; break; }
+        }
+        if (existing != null)
+        {
+            existing.Time = nodeTime;
+        }
+        else
+        {
+            list.Add(new NodeEvent { Node = nodeName, Time = nodeTime });
+        }
+        SaveNodeHistory();
+    }
+
+    // 移除节点事件记录
+    private void RemoveNodeEvent(string name, string nodeName)
+    {
+        List<NodeEvent> list;
+        if (!nodeHistory.TryGetValue(name, out list)) return;
+        list.RemoveAll(ne => ne.Node == nodeName);
+        if (list.Count == 0) nodeHistory.Remove(name);
+        SaveNodeHistory();
+    }
+
+    // 检查是否存在匹配的节点记录
+    private bool HasNodeRecord(string name, string node, string time)
+    {
+        if (string.IsNullOrEmpty(node)) return false;
+        List<NodeEvent> list;
+        if (!nodeHistory.TryGetValue(name, out list)) return false;
+        foreach (NodeEvent ne in list)
+        {
+            if (ne.Node == node) return true;
+        }
+        return false;
     }
 
     // 阶段更新时记录变更：结束旧阶段（记当前时间为结束时间），新增新阶段（记当前时间为开始时间）
