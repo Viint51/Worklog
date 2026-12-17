@@ -216,6 +216,9 @@ public class WorkLogWidget : Form
     private Label tabTimelineLabel;
     private ComboBox timelineFilterBox;
     private bool timelineLoading;
+    private bool timelineDirty = true;   // 时间线页数据是否已变更，需要重建时才重建
+    private System.Windows.Forms.Timer stageSaveTimer;   // 阶段时间改动的写盘防抖
+    private bool stageSavePending;
     private string StageHistoryFile { get { return Path.Combine(BaseDir, "stage_history.txt"); } }
     private string NodeHistoryFile { get { return Path.Combine(BaseDir, "node_history.txt"); } }
 
@@ -356,6 +359,11 @@ public class WorkLogWidget : Form
         remindTimer.Tick += delegate { CheckReminder(); };
         remindTimer.Start();
 
+        // 阶段时间连点/拖动时，写盘延后 400ms，避免每改一次就重写 txt 与 xls
+        stageSaveTimer = new System.Windows.Forms.Timer();
+        stageSaveTimer.Interval = 400;
+        stageSaveTimer.Tick += delegate { stageSaveTimer.Stop(); FlushStagePersist(); };
+
         HighlightCurrentSlot();
         ScrollToCurrentSlot();
 
@@ -418,6 +426,7 @@ public class WorkLogWidget : Form
 
     private void SaveProjects()
     {
+        timelineDirty = true;
         try
         {
             WriteAtomicLines(ProjectsFile, projects.ToArray(), false);
@@ -909,11 +918,15 @@ public class WorkLogWidget : Form
 
     private void ExportExcel()
     {
-        SaveFileDialog sfd = new SaveFileDialog();
-        sfd.Filter = "Excel 文件 (*.xls)|*.xls";
-        sfd.FileName = "工作记录_" + DateTime.Now.ToString("yyyyMMdd") + ".xls";
-        sfd.InitialDirectory = RecordsDir;
-        if (sfd.ShowDialog(this) != DialogResult.OK) return;
+        string targetPath;
+        using (SaveFileDialog sfd = new SaveFileDialog())
+        {
+            sfd.Filter = "Excel 文件 (*.xls)|*.xls";
+            sfd.FileName = "工作记录_" + DateTime.Now.ToString("yyyyMMdd") + ".xls";
+            sfd.InitialDirectory = RecordsDir;
+            if (sfd.ShowDialog(this) != DialogResult.OK) return;
+            targetPath = sfd.FileName;
+        }
 
         try
         {
@@ -1051,8 +1064,8 @@ public class WorkLogWidget : Form
             sb.AppendLine(" </Worksheet>");
             sb.AppendLine("</Workbook>");
 
-            File.WriteAllText(sfd.FileName, sb.ToString(), new UTF8Encoding(true));
-            ShowBalloon("导出成功", "已导出到 " + sfd.FileName);
+            File.WriteAllText(targetPath, sb.ToString(), new UTF8Encoding(true));
+            ShowBalloon("导出成功", "已导出到 " + targetPath);
         }
         catch (Exception ex)
         {
@@ -1251,15 +1264,19 @@ public class WorkLogWidget : Form
 
     private void ImportExcel()
     {
-        OpenFileDialog ofd = new OpenFileDialog();
-        ofd.Filter = "Excel 文件 (*.xls;*.xml)|*.xls;*.xml";
-        ofd.InitialDirectory = RecordsDir;
-        if (ofd.ShowDialog(this) != DialogResult.OK) return;
+        string sourcePath;
+        using (OpenFileDialog ofd = new OpenFileDialog())
+        {
+            ofd.Filter = "Excel 文件 (*.xls;*.xml)|*.xls;*.xml";
+            ofd.InitialDirectory = RecordsDir;
+            if (ofd.ShowDialog(this) != DialogResult.OK) return;
+            sourcePath = ofd.FileName;
+        }
 
         try
         {
             XmlDocument doc = new XmlDocument();
-            doc.Load(ofd.FileName);
+            doc.Load(sourcePath);
             XmlNamespaceManager ns = new XmlNamespaceManager(doc.NameTable);
             ns.AddNamespace("ss", "urn:schemas-microsoft-com:office:spreadsheet");
             ns.AddNamespace("x", "urn:schemas-microsoft-com:office:spreadsheet");
@@ -3118,7 +3135,8 @@ public class WorkLogWidget : Form
         dlg.Controls.Add(bB);
         dlg.Controls.Add(bC);
         dlg.CancelButton = bC;
-        dlg.ShowDialog(this);
+        try { dlg.ShowDialog(this); }
+        finally { dlg.Dispose(); }
         return result;
     }
 
@@ -3233,17 +3251,12 @@ public class WorkLogWidget : Form
         dlg.Controls.Add(okBtn);
         dlg.AcceptButton = addBtn;
 
-        if (dlg.ShowDialog(this) == DialogResult.OK)
-        {
-            SaveTags();
-            RefreshTagBoxes();
-        }
-        else
-        {
-            // 即使用右上角关闭，也兜底同步一次
-            SaveTags();
-            RefreshTagBoxes();
-        }
+        // 对话框必须在关闭后显式释放，否则控件树与字体要等 GC 才回收
+        try { dlg.ShowDialog(this); }
+        finally { dlg.Dispose(); }
+        // 即使用右上角关闭，也兜底同步一次
+        SaveTags();
+        RefreshTagBoxes();
     }
 
     // 统一填充标签下拉框（手动时段与计时器共用同一套标签）
@@ -3399,7 +3412,11 @@ public class WorkLogWidget : Form
         dlg.AcceptButton = ok;
         dlg.CancelButton = cancel;
 
-        return dlg.ShowDialog(this) == DialogResult.OK ? tb.Text : null;
+        // 先取值再释放，Dispose 之后子控件不可再访问
+        string text = null;
+        try { if (dlg.ShowDialog(this) == DialogResult.OK) text = tb.Text; }
+        finally { dlg.Dispose(); }
+        return text;
     }
 
     // 项目管理：新增 / 重命名 / 删除 / 排序（顺序决定配色）
@@ -3587,7 +3604,8 @@ public class WorkLogWidget : Form
         dlg.Controls.Add(okBtn);
         dlg.CancelButton = okBtn;
 
-        dlg.ShowDialog(this);
+        try { dlg.ShowDialog(this); }
+        finally { dlg.Dispose(); }
         SaveProjects();
         RefreshProjectBoxes();
     }
@@ -3636,7 +3654,7 @@ public class WorkLogWidget : Form
         StyleRailTab(tabKanbanLabel, idx == 3);
         if (idx == 1 && projDirty) RefreshProjectPage();
         if (idx == 3) RefreshKanbanPage();
-        if (idx == 2) RefreshTimelinePage();
+        if (idx == 2 && timelineDirty) RefreshTimelinePage();
     }
 
     private void StyleRailTab(Label lb, bool active)
@@ -3793,10 +3811,14 @@ public class WorkLogWidget : Form
 
     private void ExportProjectMeta()
     {
-        SaveFileDialog sfd = new SaveFileDialog();
-        sfd.Filter = "Excel 文件 (*.xls)|*.xls";
-        sfd.FileName = "项目管理_" + DateTime.Now.ToString("yyyyMMdd") + ".xls";
-        if (sfd.ShowDialog(this) != DialogResult.OK) return;
+        string targetPath;
+        using (SaveFileDialog sfd = new SaveFileDialog())
+        {
+            sfd.Filter = "Excel 文件 (*.xls)|*.xls";
+            sfd.FileName = "项目管理_" + DateTime.Now.ToString("yyyyMMdd") + ".xls";
+            if (sfd.ShowDialog(this) != DialogResult.OK) return;
+            targetPath = sfd.FileName;
+        }
 
         try
         {
@@ -3860,7 +3882,7 @@ public class WorkLogWidget : Form
             sb.AppendLine(" </Worksheet>");
 
             sb.AppendLine("</Workbook>");
-            File.WriteAllText(sfd.FileName, sb.ToString(), new UTF8Encoding(true));
+            File.WriteAllText(targetPath, sb.ToString(), new UTF8Encoding(true));
             MessageBox.Show("已导出 " + projects.Count + " 个项目（含全部阶段历史）。", "导出", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
         catch (Exception ex)
@@ -3871,14 +3893,18 @@ public class WorkLogWidget : Form
 
     private void ImportProjectMeta()
     {
-        OpenFileDialog ofd = new OpenFileDialog();
-        ofd.Filter = "Excel 文件 (*.xls;*.xml)|*.xls;*.xml";
-        if (ofd.ShowDialog(this) != DialogResult.OK) return;
+        string sourcePath;
+        using (OpenFileDialog ofd = new OpenFileDialog())
+        {
+            ofd.Filter = "Excel 文件 (*.xls;*.xml)|*.xls;*.xml";
+            if (ofd.ShowDialog(this) != DialogResult.OK) return;
+            sourcePath = ofd.FileName;
+        }
 
         try
         {
             XmlDocument doc = new XmlDocument();
-            doc.Load(ofd.FileName);
+            doc.Load(sourcePath);
             XmlNamespaceManager ns = new XmlNamespaceManager(doc.NameTable);
             ns.AddNamespace("x", "urn:schemas-microsoft-com:office:spreadsheet");
             XmlNodeList rows = doc.SelectNodes("//x:Worksheet/x:Table/x:Row", ns);
@@ -4276,6 +4302,7 @@ public class WorkLogWidget : Form
         if (timelineBody == null || timelineFilterBox == null) return;
         if (timelineLoading) return;
         timelineLoading = true;
+        timelineDirty = false;   // 本次已按最新数据重建
         try
         {
             DisposeChildren(timelineBody);
@@ -4355,9 +4382,9 @@ public class WorkLogWidget : Form
                         Label stLb = MakeFieldLabel(string.IsNullOrEmpty(ev.Stage) ? "(未命名)" : ev.Stage, stageColX, y, stageColW, ctrlH);
                         stLb.ForeColor = C_Text;
                         DateTimePicker sDp = MakeDateTimePicker(startColX, y, startColW, ctrlH, ev.Start,
-                            delegate (string v) { captured.Start = v; SaveStageHistory(); RefreshStageLogExcel(); });
+                            delegate (string v) { captured.Start = v; ScheduleStagePersist(); });
                         DateTimePicker eDp = MakeDateTimePicker(endColX, y, endColW, ctrlH, ev.End,
-                            delegate (string v) { captured.End = v; SaveStageHistory(); RefreshStageLogExcel(); });
+                            delegate (string v) { captured.End = v; ScheduleStagePersist(); });
                         // 删除阶段
                         Button stDel = new Button();
                         stDel.Text = "✕";
@@ -5913,7 +5940,8 @@ public class WorkLogWidget : Form
         dlg.Controls.Add(okBtn);
         dlg.CancelButton = okBtn;
 
-        dlg.ShowDialog(this);
+        try { dlg.ShowDialog(this); }
+        finally { dlg.Dispose(); }
         SaveOneLabelList(file, list);
         RefreshProjectPage();
     }
@@ -6002,6 +6030,7 @@ public class WorkLogWidget : Form
 
     private void SaveStageHistory()
     {
+        timelineDirty = true;
         try
         {
             StringBuilder sb = new StringBuilder();
@@ -6018,6 +6047,24 @@ public class WorkLogWidget : Form
             WriteAtomic(StageHistoryFile, sb.ToString(), false);
         }
         catch { }
+    }
+
+    // 阶段时间只能一个个点/滚，每次都整份重写 txt 和 xls 太浪费：
+    // 先置脏并重启防抖计时器，安静 400ms 后统一落盘一次。
+    private void ScheduleStagePersist()
+    {
+        stageSavePending = true;
+        if (stageSaveTimer == null) { FlushStagePersist(); return; }
+        stageSaveTimer.Stop();
+        stageSaveTimer.Start();
+    }
+
+    private void FlushStagePersist()
+    {
+        if (!stageSavePending) return;
+        stageSavePending = false;
+        SaveStageHistory();
+        RefreshStageLogExcel();
     }
 
     // ---------- 节点历史：读写 ----------
@@ -6049,6 +6096,7 @@ public class WorkLogWidget : Form
 
     private void SaveNodeHistory()
     {
+        timelineDirty = true;
         try
         {
             StringBuilder sb = new StringBuilder();
@@ -7317,9 +7365,11 @@ public class WorkLogWidget : Form
     // 退出时停掉所有定时器，避免句柄和回调随进程残留
     private void StopTimers()
     {
+        // 退出前把还没落盘的阶段时间改动立即写完
+        FlushStagePersist();
         System.Windows.Forms.Timer[] ts = new System.Windows.Forms.Timer[]
         {
-            saveTimer, tickTimer, rolloverTimer, observeTimer, remindTimer, timerTick
+            saveTimer, tickTimer, rolloverTimer, observeTimer, remindTimer, timerTick, stageSaveTimer
         };
         for (int i = 0; i < ts.Length; i++)
         {
@@ -7327,7 +7377,7 @@ public class WorkLogWidget : Form
             try { ts[i].Stop(); ts[i].Dispose(); } catch { }
         }
         saveTimer = null; tickTimer = null; rolloverTimer = null;
-        observeTimer = null; remindTimer = null; timerTick = null;
+        observeTimer = null; remindTimer = null; timerTick = null; stageSaveTimer = null;
     }
 
     private void DisposeFonts()
