@@ -25,9 +25,13 @@ public class WorkLogWidget : Form
     [DllImport("user32.dll")] private static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
 
     // DPI 感知 P/Invoke
-    [DllImport("user32.dll")] private static extern bool SetProcessDpiAwarenessContext(int dpiAwarenessContext);
-    private const int DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4;
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr SetProcessDpiAwarenessContext(IntPtr dpiAwarenessContext);
+    private static readonly IntPtr DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = new IntPtr(-4);
+    // Win8.1 兜底（shcore）：1 = System，2 = Per-Monitor
+    [DllImport("shcore.dll")] private static extern int SetProcessDpiAwareness(int awareness);
     [DllImport("user32.dll")] private static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr hwnd);
 
     // 圆角窗口（Windows 11），交给系统绘制比拼 Region 平滑
     [DllImport("dwmapi.dll")] private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
@@ -61,6 +65,24 @@ public class WorkLogWidget : Form
     private readonly List<Panel> separators = new List<Panel>();
     private readonly List<int> separatorPos = new List<int>();
     private bool collapsingNote;
+    private bool loadFailed;         // 当天记录文件读取失败时置位，避免空内容把原文件覆盖掉
+    private int chromeBase;          // 记录页除列表区以外（表头+复制条+计时条）的基准高度
+    private DateTime lastSaveFailNotify = DateTime.MinValue;
+    private static readonly int SelfPid = System.Diagnostics.Process.GetCurrentProcess().Id;
+
+    // ---------- DPI 自适应（每屏独立 DPI） ----------
+    private int uiDpi = 96;          // 当前所在屏幕的 DPI（96 = 100%）
+    private int baseDpi = 96;        // 启动时所在屏幕的 DPI，所有控件尺寸以它为基准
+    private bool dpiInit;            // 已读取到启动屏幕 DPI
+    private bool dpiReady;           // 首次布局完成，可以响应 WM_DPICHANGED
+    private float dsBase = -1f;      // Ds() 的启动基准比例（延迟取一次）
+    private const int WM_DPICHANGED = 0x02E0;
+    private const int WM_DISPLAYCHANGE = 0x007E;
+    private const int WM_MOVE = 0x0003;
+    private bool adapting;           // 正在按屏幕适配窗口，避免 WM_MOVE 递归
+    private string lastScreenName = "";  // 上一次所在屏幕（同 DPI 但不同分辨率也能感知）
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DpiRect { public int Left, Top, Right, Bottom; }
 
     // ---------- 配色（对齐 PowerShell 参考版） ----------
     private static readonly Color C_Accent     = Color.FromArgb(59, 111, 212);
@@ -101,9 +123,9 @@ public class WorkLogWidget : Form
     private readonly List<string> tags = new List<string>();
     private readonly List<string> projects = new List<string>();
     private List<DateTime> holidays = new List<DateTime>();
-    private bool holidaysLoaded;
+    private volatile bool holidaysLoaded;
     private List<DateTime> workdays = new List<DateTime>();
-    private bool workdaysLoaded;
+    private volatile bool workdaysLoaded;
     private string TagsFile { get { return Path.Combine(BaseDir, "tags.txt"); } }
     private string ProjectsFile { get { return Path.Combine(BaseDir, "projects.txt"); } }
     private string ProjectMetaFile { get { return Path.Combine(BaseDir, "project_meta.txt"); } }
@@ -181,7 +203,7 @@ public class WorkLogWidget : Form
     private Label tabProjLabel;
     private FlowLayoutPanel projFlow;
     private ContextMenuStrip projMenu;
-    private ComboBox projYearBox, projMonthBox, projStatusBox;
+    private ComboBox projYearBox, projStatusBox;
     private bool filterLoading;
     private bool projDirty = true;
     private int currentPage;
@@ -236,13 +258,37 @@ public class WorkLogWidget : Form
     private ContextMenuStrip trayMenu;
     private ToolTip toolTip;
 
+    // 每屏独立 DPI（Per-Monitor V2）：窗口跨屏时系统会发 WM_DPICHANGED，由 HandleDpiChanged 重排界面
+    private static void EnableDpiAwareness()
+    {
+        try { if (SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) != IntPtr.Zero) return; }
+        catch { }
+        try { if (SetProcessDpiAwareness(2) == 0) return; }
+        catch { }
+        try { SetProcessDPIAware(); }
+        catch { }
+    }
+
     [STAThread]
     public static void Main()
     {
+        // 单实例：两个实例同时打开同一天的记录时，各自在内存里保存一份，后保存的会覆盖先保存的，
+        // 这里用命名互斥量拦住第二个实例（上一个实例异常退出留下的互斥量会被系统自动释放）
+        singleInstanceMutex = new System.Threading.Mutex(false, "Local\\WorkLogWidget_SingleInstance_v1");
+        bool owned = false;
+        try { owned = singleInstanceMutex.WaitOne(0, false); }
+        catch (System.Threading.AbandonedMutexException) { owned = true; }
+        if (!owned)
+        {
+            MessageBox.Show("「工作记录」已经在运行，请在系统托盘中双击图标打开。", "工作记录",
+                MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
         // 参考 PowerShell 版的做法：先声明 DPI 感知，再加载 WinForms
+        // System DPI Aware：跟随主屏 DPI；跨屏时由系统自动位图缩放，稳定可靠
         // Per-Monitor V2（Windows 10 1703+），让 Windows 不把整窗口当位图拉伸
-        try { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); }
-        catch { try { SetProcessDPIAware(); } catch { } }
+        EnableDpiAwareness();
 
         Application.EnableVisualStyles();
         // 强制 WinForms 用 GDI TextRenderer（ClearType + GridFit）渲染 Label/Button/TextBox
@@ -260,7 +306,10 @@ public class WorkLogWidget : Form
             catch { }
         };
         Application.Run(new WorkLogWidget());
+        try { singleInstanceMutex.ReleaseMutex(); } catch { }
     }
+
+    private static System.Threading.Mutex singleInstanceMutex;
 
     public WorkLogWidget()
     {
@@ -344,7 +393,7 @@ public class WorkLogWidget : Form
     {
         try
         {
-            File.WriteAllLines(TagsFile, tags.ToArray(), new UTF8Encoding(true));
+            WriteAtomicLines(TagsFile, tags.ToArray(), false);
         }
         catch { }
     }
@@ -371,7 +420,7 @@ public class WorkLogWidget : Form
     {
         try
         {
-            File.WriteAllLines(ProjectsFile, projects.ToArray(), new UTF8Encoding(true));
+            WriteAtomicLines(ProjectsFile, projects.ToArray(), false);
         }
         catch { }
     }
@@ -692,7 +741,7 @@ public class WorkLogWidget : Form
         GetWindowThreadProcessId(hWnd, out pid);
         // 排除本程序（含标签管理、复盘、月历等弹出窗口）
         // 注意：标题在上面已经取到了，这里必须一并清空，否则会被当成外部窗口采集下来
-        if (pid == (uint)System.Diagnostics.Process.GetCurrentProcess().Id)
+        if (pid == (uint)SelfPid)
         {
             procName = ""; title = "";
             return;
@@ -701,8 +750,8 @@ public class WorkLogWidget : Form
         {
             try
             {
-                System.Diagnostics.Process p = System.Diagnostics.Process.GetProcessById((int)pid);
-                procName = p.ProcessName;
+                using (System.Diagnostics.Process p = System.Diagnostics.Process.GetProcessById((int)pid))
+                    procName = p.ProcessName;
             }
             catch
             {
@@ -873,16 +922,15 @@ public class WorkLogWidget : Form
             sb.AppendLine("<?mso-application progid=\"Excel.Sheet\"?>");
             sb.AppendLine("<Workbook xmlns=\"urn:schemas-microsoft-com:office:spreadsheet\"");
             sb.AppendLine(" xmlns:ss=\"urn:schemas-microsoft-com:office:spreadsheet\">");
+            // Styles 必须是 Workbook 的直接子节点，且位于 Worksheet 之前，否则 Excel 会报文档损坏
+            sb.AppendLine(" <Styles>");
+            sb.AppendLine("  <Style ss:ID=\"YearHdr\"><Font ss:Bold=\"1\" ss:Size=\"12\"/>" +
+                "<Interior ss:Color=\"#DCE6F1\" ss:Pattern=\"Solid\"/></Style>");
+            sb.AppendLine("  <Style ss:ID=\"MonthHdr\"><Font ss:Bold=\"1\"/>" +
+                "<Interior ss:Color=\"#EFF5FB\" ss:Pattern=\"Solid\"/></Style>");
+            sb.AppendLine(" </Styles>");
             sb.AppendLine(" <Worksheet ss:Name=\"工作记录\">");
             sb.AppendLine("  <Table>");
-
-            // 样式：年/月分组标签行
-            sb.AppendLine("  <Styles>");
-            sb.AppendLine("   <Style ss:ID=\"YearHdr\"><Font ss:Bold=\"1\" ss:Size=\"12\"/>" +
-                "<Interior ss:Color=\"#DCE6F1\" ss:Pattern=\"Solid\"/></Style>");
-            sb.AppendLine("   <Style ss:ID=\"MonthHdr\"><Font ss:Bold=\"1\"/>" +
-                "<Interior ss:Color=\"#EFF5FB\" ss:Pattern=\"Solid\"/></Style>");
-            sb.AppendLine("  </Styles>");
 
             // 表头
             sb.AppendLine("   <Row>");
@@ -1015,7 +1063,8 @@ public class WorkLogWidget : Form
     private string XmlCell(string text)
     {
         string safe = SecurityElement.Escape(text ?? "");
-        return "    <Cell><Data ss:Type=\"String\">" + safe + "</Data></Cell>";
+        // xml:space="preserve"：保留首尾空格与换行，Excel 打开/再导入时不丢格式
+        return "    <Cell><Data ss:Type=\"String\" xml:space=\"preserve\">" + safe + "</Data></Cell>";
     }
 
     // 加班标记：工作日看时段，非工作日看日期；优先级 节假日 > 周末 > 18点后 > 8点前
@@ -1128,8 +1177,8 @@ public class WorkLogWidget : Form
 
                 holidayDates.Sort();
                 workDates.Sort();
-                File.WriteAllLines(Path.Combine(BaseDir, "holidays_auto.txt"), holidayDates.ToArray(), new UTF8Encoding(true));
-                File.WriteAllLines(Path.Combine(BaseDir, "workdays_auto.txt"), workDates.ToArray(), new UTF8Encoding(true));
+                WriteAtomicLines(Path.Combine(BaseDir, "holidays_auto.txt"), holidayDates.ToArray(), false);
+                WriteAtomicLines(Path.Combine(BaseDir, "workdays_auto.txt"), workDates.ToArray(), false);
 
                 // 使下次判断重新读取最新数据
                 holidaysLoaded = false;
@@ -1227,45 +1276,61 @@ public class WorkLogWidget : Form
                 new Dictionary<string, Dictionary<string, string[]>>();
             // dayData[date][slotKey] = [tag, content]
 
+            // 按表头列名定位字段：Excel 重新保存后空单元格可能被省略（只剩 ss:Index），
+            // 不能再用 cells.Count 去猜列数，否则内容/标签/项目全错位
+            List<string> header = null;
+            bool headerHasSlot = false;
             bool firstRow = true;
             foreach (XmlNode row in rows)
             {
-                if (firstRow) { firstRow = false; continue; } // 跳过表头
-                XmlNodeList cells = row.SelectNodes("x:Cell", ns);
-                if (cells == null || cells.Count < 4) continue;
-
-                string date = GetCellText(cells[0]);
-                // 兼容 11 列（含项目列）、10 列（日期/年/月/时段/…）、8 列（含备注）与旧 4 列格式
-                string slot, tag, project, content, note = "";
-                project = "";
-                if (cells.Count >= 11)
+                List<string> cells = GetRowCells(row, ns);
+                if (firstRow)
                 {
-                    slot = GetCellText(cells[3]);
-                    tag = GetCellText(cells[6]);
-                    project = GetCellText(cells[7]);
-                    content = GetCellText(cells[8]);
-                    note = GetCellText(cells[10]);
+                    firstRow = false;
+                    header = cells;
+                    headerHasSlot = FindCol(header, "时段", -1) >= 0;
+                    if (headerHasSlot) continue; // 跳过表头行
+                }
+
+                string date = headerHasSlot ? CellAt(cells, FindCol(header, "日期", 0)) : CellAt(cells, 0);
+                string slot, tag = "", project = "", content = "", note = "";
+                if (headerHasSlot)
+                {
+                    slot = CellAt(cells, FindCol(header, "时段", 3));
+                    tag = CellAt(cells, FindCol(header, "标签", 6));
+                    project = CellAt(cells, FindCol(header, "项目", 7));
+                    content = CellAt(cells, FindCol(header, "内容", 8));
+                    note = CellAt(cells, FindCol(header, "备注", 10));
+                }
+                else if (cells.Count >= 11)
+                {
+                    // 兼容无表头的旧导出（列数判断）
+                    slot = CellAt(cells, 3);
+                    tag = CellAt(cells, 6);
+                    project = CellAt(cells, 7);
+                    content = CellAt(cells, 8);
+                    note = CellAt(cells, 10);
                 }
                 else if (cells.Count >= 10)
                 {
-                    slot = GetCellText(cells[3]);
-                    tag = GetCellText(cells[6]);
-                    content = GetCellText(cells[7]);
-                    note = GetCellText(cells[9]);
+                    slot = CellAt(cells, 3);
+                    tag = CellAt(cells, 6);
+                    content = CellAt(cells, 7);
+                    note = CellAt(cells, 9);
                 }
                 else
                 {
-                    slot = GetCellText(cells[1]);
+                    slot = CellAt(cells, 1);
                     if (cells.Count >= 6)
                     {
-                        tag = GetCellText(cells[4]);
-                        content = GetCellText(cells[5]);
-                        if (cells.Count >= 8) note = GetCellText(cells[7]);
+                        tag = CellAt(cells, 4);
+                        content = CellAt(cells, 5);
+                        if (cells.Count >= 8) note = CellAt(cells, 7);
                     }
                     else
                     {
-                        tag = GetCellText(cells[2]);
-                        content = GetCellText(cells[3]);
+                        tag = CellAt(cells, 2);
+                        content = CellAt(cells, 3);
                     }
                 }
 
@@ -1316,17 +1381,22 @@ public class WorkLogWidget : Form
                     }
                 }
 
-                // 用导入数据覆盖
+                // 用导入数据覆盖；导出文件里空白的时段行（导出时会写空占位）不拿来清空现有内容
                 foreach (KeyValuePair<string, string[]> slot in kv.Value)
                 {
-                    existingContent[slot.Key] = slot.Value[1];
-                    existingTag[slot.Key] = slot.Value[0];
-                    if (slot.Value.Length > 2) existingNote[slot.Key] = slot.Value[2];
+                    string impTag = slot.Value.Length > 0 ? (slot.Value[0] ?? "").Trim() : "";
+                    string impContent = slot.Value.Length > 1 ? (slot.Value[1] ?? "").Trim() : "";
+                    string impNote = slot.Value.Length > 2 ? (slot.Value[2] ?? "").Trim() : "";
+                    string impProj = slot.Value.Length > 3 ? (slot.Value[3] ?? "").Trim() : "";
+                    if (impTag.Length == 0 && impContent.Length == 0 && impNote.Length == 0 && impProj.Length == 0)
+                        continue;
+                    existingContent[slot.Key] = impContent;
+                    existingTag[slot.Key] = impTag;
+                    if (slot.Value.Length > 2) existingNote[slot.Key] = impNote;
                     if (slot.Value.Length > 3)
                     {
-                        existingProj[slot.Key] = slot.Value[3];
-                        string pj = slot.Value[3] == null ? "" : slot.Value[3].Trim();
-                        if (pj.Length > 0 && !projects.Contains(pj)) projects.Add(pj);
+                        existingProj[slot.Key] = impProj;
+                        if (impProj.Length > 0 && !projects.Contains(impProj)) projects.Add(impProj);
                     }
                 }
 
@@ -1350,7 +1420,7 @@ public class WorkLogWidget : Form
                         if (nt.Length > 0) sb.AppendLine("  备注：" + nt);
                     }
                 }
-                File.WriteAllText(file, sb.ToString(), new UTF8Encoding(true));
+                WriteAtomic(file, sb.ToString(), true);
                 updated++;
             }
 
@@ -1368,6 +1438,53 @@ public class WorkLogWidget : Form
     {
         XmlNode data = cell.SelectSingleNode("*[local-name()='Data']");
         return data != null ? (data.InnerText ?? "") : "";
+    }
+
+    // 读一行单元格，按 ss:Index 补齐被省略的空单元格，并按 ss:MergeAcross 占位
+    private List<string> GetRowCells(XmlNode row, XmlNamespaceManager ns)
+    {
+        List<string> result = new List<string>();
+        XmlNodeList cells = row.SelectNodes("x:Cell", ns);
+        if (cells == null) return result;
+        foreach (XmlNode cell in cells)
+        {
+            int idx = AttrInt(cell, "Index");
+            if (idx > 0)
+                while (result.Count < idx - 1) result.Add("");
+            result.Add(GetCellText(cell));
+            int merge = AttrInt(cell, "MergeAcross");
+            for (int k = 0; k < merge; k++) result.Add("");
+        }
+        return result;
+    }
+
+    private static int AttrInt(XmlNode node, string localName)
+    {
+        if (node == null || node.Attributes == null) return 0;
+        foreach (XmlAttribute a in node.Attributes)
+        {
+            if (a.LocalName == localName)
+            {
+                int v;
+                if (int.TryParse(a.Value, out v)) return v;
+                return 0;
+            }
+        }
+        return 0;
+    }
+
+    private static int FindCol(List<string> header, string name, int fallback)
+    {
+        if (header != null)
+            for (int i = 0; i < header.Count; i++)
+                if (header[i] != null && header[i].Trim() == name) return i;
+        return fallback;
+    }
+
+    private static string CellAt(List<string> cells, int idx)
+    {
+        if (cells == null || idx < 0 || idx >= cells.Count) return "";
+        return (cells[idx] ?? "").Trim();
     }
 
     private void ShowBalloon(string title, string msg)
@@ -1411,6 +1528,7 @@ public class WorkLogWidget : Form
         closeBtnFont = new Font(FONT, 12F, FontStyle.Regular); // × ◀ ▶ ☰ 箭头用大点字号避免糊
         plusFont = new Font(FONT, 9.5F, FontStyle.Bold);
         kanbanBigFont = new Font(FONT, 22F, FontStyle.Bold);   // 看板数字
+        dsBase = baseFont.Height / 17f;   // 之后 Ds() 一直用启动时的这个基准（字体被 DPI 缩放后不能再取 Height）
 
         this.FormBorderStyle = FormBorderStyle.None;
         this.TopMost = false;
@@ -1438,7 +1556,7 @@ public class WorkLogWidget : Form
         int desiredH = headerH + 6 + slotCount * rowH + sepCount * sepH + 6 + copyH + timerH;
         int height = Math.Min(desiredH, wa.Height - 80);
         this.Size = new Size(width + railW, height);
-        this.Location = new Point(wa.Right - width - railW - 16, wa.Top + 16);
+        this.Location = new Point(wa.Right - width - railW - 16, wa.Top + 80);
         this.BackColor = C_Win;
 
         listPanel = new Panel();
@@ -1465,62 +1583,36 @@ public class WorkLogWidget : Form
         // 此时重设所有 row 的 Width 和子控件位置，避免滚动条挤掉右侧
         this.Load += delegate
         {
-            // 预热项目管理页缓存：首次切页前先在后台构建好卡片，切页时直接显示
+            LayoutRecordRows();
+            chromeBase = this.Height - listPanel.Height;   // 记下表头+复制条+计时条的基准高度，之后按 DpiRel 换算
+            AdaptToScreen(this.Bounds, false);   // 首次显示时按实际所在屏幕的分辨率/工作区适配一次
+        };
+
+        // 窗体首次显示后统一刷新一次：此时窗口尺寸/行宽/DPI 都已定稿，
+        // 重新从 md 读取当天内容并重绘，避免启动瞬间布局未完成导致页面空白
+        this.Shown += delegate
+        {
             this.BeginInvoke((System.Windows.Forms.MethodInvoker)delegate
             {
-                if (!projDirty) return;
-                bool wasVisible = projPage.Visible;
-                projPage.Visible = true;   // 让 projFlow 拿到正确宽度
-                RefreshProjectPage();
-                projPage.Visible = wasVisible;
+                loading = true;
+                try { LoadDay(currentDate); }
+                finally { loading = false; }
+                LayoutRecordRows();
+                HighlightCurrentSlot();
+                ScrollToCurrentSlot();
+                this.Invalidate(true);
+                this.Update();
+
+                // 预热项目管理页缓存：首次切页前先构建好卡片，切页时直接显示
+                if (projDirty)
+                {
+                    bool wasVisible = projPage.Visible;
+                    projPage.Visible = true;   // 让 projFlow 拿到正确宽度
+                    try { RefreshProjectPage(); }
+                    catch { }
+                    finally { projPage.Visible = wasVisible; }
+                }
             });
-            int realW = listPanel.ClientSize.Width;
-            int tagW = 104;
-            int tagX = realW - tagW - 8;   // 标签胶囊右边缘距 row 右边 8px
-            int projX = tagX - tagW - 6;   // 项目胶囊在标签左侧
-            foreach (var kv in rowPanels)
-            {
-                Panel row = kv.Value;
-                row.Width = realW;
-                ComboBox cb;
-                if (tagBoxes.TryGetValue(kv.Key, out cb))
-                {
-                    cb.Left = tagX;
-                    cb.Width = tagW;
-                }
-                Panel tagDot;
-                if (tagDots.TryGetValue(kv.Key, out tagDot))
-                {
-                    tagDot.Left = tagX;
-                    tagDot.Width = tagW;
-                    tagDot.Invalidate();  // 重绘，让 Paint 事件里的 p.Width 用新值
-                }
-                ComboBox pcb;
-                if (projectBoxes.TryGetValue(kv.Key, out pcb))
-                {
-                    pcb.Left = projX;
-                    pcb.Width = tagW;
-                }
-                Panel projDot;
-                if (projDots.TryGetValue(kv.Key, out projDot))
-                {
-                    projDot.Left = projX;
-                    projDot.Width = tagW;
-                    projDot.Invalidate();
-                }
-                TextBox tb;
-                if (boxes.TryGetValue(kv.Key, out tb))
-                {
-                    tb.Width = projX - tb.Left - 6;
-                }
-                TextBox nb;
-                if (noteBoxes.TryGetValue(kv.Key, out nb))
-                {
-                    nb.Width = projX - nb.Left - 6;
-                }
-            }
-            foreach (var sep in separators)
-                sep.Width = realW - 20;
         };
 
         Panel header = new Panel();
@@ -1534,12 +1626,13 @@ public class WorkLogWidget : Form
                 e.Graphics.DrawLine(p, 0, header.Height - 1, header.Width, header.Height - 1);
         };
 
-        // 日期显示（点击弹出日历选择）
+        // 日期显示（仅日期文字区域可点击弹出日历，顶栏中间空白处不响应）
         dateLabel = new Label();
-        dateLabel.Dock = DockStyle.Fill;
+        dateLabel.Dock = DockStyle.Left;
+        dateLabel.AutoSize = false;
         dateLabel.UseCompatibleTextRendering = false;  // 强制 GDI TextRenderer ClearType
         dateLabel.TextAlign = ContentAlignment.MiddleLeft;
-        dateLabel.Padding = new Padding(12, 0, 0, 0);
+        dateLabel.Padding = new Padding(12, 0, 8, 0);
         dateLabel.Font = headerFont;
         dateLabel.ForeColor = C_Text;
         dateLabel.BackColor = Color.Transparent;
@@ -1710,6 +1803,71 @@ public class WorkLogWidget : Form
         BuildTray();
         this.KeyPreview = true;
         this.KeyDown += OnKeyDown;
+        dpiReady = true;   // 界面构建完成，之后收到 WM_DPICHANGED 才做缩放
+    }
+
+    // 按当前行宽重排记录页每一行的右侧列：标签胶囊、项目胶囊、内容框、分隔线
+    // （窗体首次显示后、以及跨屏 DPI 变化后都要调用；常量按 DpiRel 缩放）
+    private void LayoutRecordRows()
+    {
+        if (listPanel == null) return;
+        float rel = DpiRel;
+        int realW = listPanel.ClientSize.Width;
+        if (realW <= 0) return;
+        int tagW = (int)Math.Round(104 * rel);
+        int gap8 = (int)Math.Round(8 * rel);
+        int gap6 = (int)Math.Round(6 * rel);
+        int gap20 = (int)Math.Round(20 * rel);
+        int tagX = realW - tagW - gap8;   // 标签胶囊右边缘距 row 右边 8px
+        int projX = tagX - tagW - gap6;   // 项目胶囊在标签左侧
+        int minContentW = Math.Max(24, (int)Math.Round(60 * rel));   // 屏幕很窄时内容框保底宽度
+        foreach (var kv in rowPanels)
+        {
+            Panel row = kv.Value;
+            row.Width = realW;
+            ComboBox cb;
+            if (tagBoxes.TryGetValue(kv.Key, out cb))
+            {
+                cb.Left = tagX;
+                cb.Width = tagW;
+            }
+            Panel tagDot;
+            if (tagDots.TryGetValue(kv.Key, out tagDot))
+            {
+                tagDot.Left = tagX;
+                tagDot.Width = tagW;
+                tagDot.Invalidate();  // 重绘，让 Paint 事件里的 p.Width 用新值
+            }
+            ComboBox pcb;
+            if (projectBoxes.TryGetValue(kv.Key, out pcb))
+            {
+                pcb.Left = projX;
+                pcb.Width = tagW;
+            }
+            Panel projDot;
+            if (projDots.TryGetValue(kv.Key, out projDot))
+            {
+                projDot.Left = projX;
+                projDot.Width = tagW;
+                projDot.Invalidate();
+            }
+            TextBox tb;
+            if (boxes.TryGetValue(kv.Key, out tb))
+            {
+                int tw = projX - tb.Left - gap6;
+                if (tw < minContentW) tw = minContentW;
+                tb.Width = tw;
+            }
+            TextBox nb;
+            if (noteBoxes.TryGetValue(kv.Key, out nb))
+            {
+                int nw = projX - nb.Left - gap6;
+                if (nw < minContentW) nw = minContentW;
+                nb.Width = nw;
+            }
+        }
+        foreach (var sep in separators)
+            sep.Width = realW - gap20;
     }
 
     // 时间槽下方、计时器上方的自动复制条
@@ -1761,12 +1919,14 @@ public class WorkLogWidget : Form
         f.Text = "时间分析复盘";
         f.Icon = this.Icon;
         f.ShowIcon = true;
-        f.Size = new Size(640, 720);
-        f.MinimumSize = new Size(480, 400);
+        f.Size = new Size((int)Math.Round(640 * DpiRel), (int)Math.Round(720 * DpiRel));
+        f.MinimumSize = new Size((int)Math.Round(480 * DpiRel), (int)Math.Round(400 * DpiRel));
         f.StartPosition = FormStartPosition.CenterParent;
         f.MinimizeBox = false;
         f.BackColor = Color.FromArgb(245, 250, 255);
-        f.Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Regular);  // 比主界面小半级
+        Font reviewDialogFont = new Font("Microsoft YaHei UI", 9f * DpiRel, FontStyle.Regular);  // 比主界面小半级；随所在屏幕 DPI 缩放
+        f.Font = reviewDialogFont;
+        f.Disposed += delegate { try { reviewDialogFont.Dispose(); } catch { } };
         f.AutoScaleMode = AutoScaleMode.None;  // 阻止 WinForms 自动缩放控件位置/尺寸
 
         int fs = f.Font.Height;
@@ -1817,22 +1977,24 @@ public class WorkLogWidget : Form
 
         Panel projBar = new Panel();
         projBar.Dock = DockStyle.Top;
-        projBar.Height = btnH + 16;
+        projBar.Height = 42;
         projBar.BackColor = Color.FromArgb(235, 245, 255);
 
         Label lbProj = new Label();
         lbProj.Text = "项目：";
         lbProj.AutoSize = true;
-        lbProj.Location = new Point(10, 8);
         lbProj.UseCompatibleTextRendering = false;
         lbProj.TextAlign = ContentAlignment.MiddleLeft;
 
         ComboBox cbProj = new ComboBox();
         cbProj.DropDownStyle = ComboBoxStyle.DropDownList;
-        cbProj.Bounds = new Rectangle(56, 5, 200, btnH);
+        cbProj.Width = 200;
         cbProj.Items.Add("全部项目");
         foreach (string pr in projects) cbProj.Items.Add(pr);
         cbProj.SelectedIndex = 0;
+        int projComboH = cbProj.PreferredHeight;
+        lbProj.Location = new Point(10, (projBar.Height - lbProj.PreferredHeight) / 2);
+        cbProj.Location = new Point(lbProj.Right + 6, (projBar.Height - projComboH) / 2);
 
         projBar.Controls.Add(lbProj);
         projBar.Controls.Add(cbProj);
@@ -1937,6 +2099,55 @@ public class WorkLogWidget : Form
         if (to > yest) to = yest;
     }
 
+    // 单日记录解析结果（复盘/甘特图/阶段统计会反复读同一批文件，必须缓存，否则项目×阶段×天数 重复读盘会卡死界面）
+    private class ParsedDay
+    {
+        public Dictionary<string, string> Contents = new Dictionary<string, string>();
+        public Dictionary<string, string> Tag = new Dictionary<string, string>();
+        public Dictionary<string, string> Note = new Dictionary<string, string>();
+        public Dictionary<string, string> Proj = new Dictionary<string, string>();
+    }
+    private Dictionary<string, ParsedDay> dayCache;
+
+    private void WithDayCache(Action body)
+    {
+        Dictionary<string, ParsedDay> prev = dayCache;
+        dayCache = new Dictionary<string, ParsedDay>(StringComparer.OrdinalIgnoreCase);
+        try { body(); }
+        finally { dayCache = prev; }
+    }
+
+    private ParsedDay GetParsedDay(string file)
+    {
+        ParsedDay pd;
+        if (dayCache != null && dayCache.TryGetValue(file, out pd)) return pd;
+        pd = new ParsedDay();
+        string lastKey = null;
+        foreach (string line in File.ReadAllLines(file, Encoding.UTF8))
+        {
+            string head = line.TrimStart();
+            if (head.StartsWith("备注：") && lastKey != null)
+            {
+                pd.Note[lastKey] = head.Substring(3).Trim();
+                continue;
+            }
+            string t = line.Trim();
+            if (!t.StartsWith("- ")) continue;
+            string rest = t.Substring(2);
+            int sp = rest.IndexOf(' ');
+            string key = sp > 0 ? rest.Substring(0, sp) : rest;
+            string body = sp > 0 ? rest.Substring(sp + 1).TrimStart() : "";
+            lastKey = key;
+            string tag, project, content;
+            ParseSlotBody(body, out tag, out project, out content);
+            pd.Contents[key] = content;
+            pd.Tag[key] = tag;
+            pd.Proj[key] = project;
+        }
+        if (dayCache != null) dayCache[file] = pd;
+        return pd;
+    }
+
     // 解析单日记录文件为 内容/标签/备注 三个映射
     private void ParseRecordFile(string file,
         Dictionary<string, string> contents,
@@ -1981,11 +2192,11 @@ public class WorkLogWidget : Form
 
     private void AppendReviewLine(RichTextBox rtb, string text, bool bold, float size, Color color)
     {
-        string fk = (bold ? "B" : "R") + size.ToString("0.##");
+        string fk = (bold ? "B" : "R") + size.ToString("0.##") + "@" + DpiRel.ToString("0.##");
         Font f;
         if (!reviewFonts.TryGetValue(fk, out f))
         {
-            f = new Font("Microsoft YaHei", size, bold ? FontStyle.Bold : FontStyle.Regular);
+            f = new Font("Microsoft YaHei", Math.Max(1f, size * DpiRel), bold ? FontStyle.Bold : FontStyle.Regular);
             reviewFonts.Add(fk, f);
         }
         rtb.SelectionStart = rtb.TextLength;
@@ -1996,6 +2207,11 @@ public class WorkLogWidget : Form
     }
 
     private void BuildReviewReport(RichTextBox rtb, DateTime from, DateTime to, string projectFilter)
+    {
+        WithDayCache(delegate { BuildReviewReportCore(rtb, from, to, projectFilter); });
+    }
+
+    private void BuildReviewReportCore(RichTextBox rtb, DateTime from, DateTime to, string projectFilter)
     {
         int totalMin = 0;
         int records = 0;
@@ -2012,12 +2228,13 @@ public class WorkLogWidget : Form
             string file = Path.Combine(RecordsDir, d.ToString("yyyy-MM-dd") + ".md");
             if (!File.Exists(file)) continue;
 
-            Dictionary<string, string> contents = new Dictionary<string, string>();
-            Dictionary<string, string> tagMap = new Dictionary<string, string>();
-            Dictionary<string, string> noteMap = new Dictionary<string, string>();
-            Dictionary<string, string> projMap = new Dictionary<string, string>();
-            try { ParseRecordFile(file, contents, tagMap, noteMap, projMap); }
+            ParsedDay pd;
+            try { pd = GetParsedDay(file); }
             catch { continue; }
+            Dictionary<string, string> contents = pd.Contents;
+            Dictionary<string, string> tagMap = pd.Tag;
+            Dictionary<string, string> noteMap = pd.Note;
+            Dictionary<string, string> projMap = pd.Proj;
 
             bool dayHas = false;
             foreach (SlotInfo s in slots)
@@ -2414,6 +2631,8 @@ public class WorkLogWidget : Form
         {
             try { File.AppendAllText(Path.Combine(BaseDir, "crash.log"), DateTime.Now + " TIMER: " + ex + "\r\n"); }
             catch { }
+            // 以前写入失败只留日志，界面上什么都不提示，用户以为已经记上了
+            ShowBalloon("计时写入失败", "本次计时未能写入记录：" + ex.Message);
         }
     }
 
@@ -2448,19 +2667,28 @@ public class WorkLogWidget : Form
             return;
         }
 
-        // 非当前显示日期：直接更新对应的记录文件
+        // 非当前显示日期：直接更新对应的记录文件（必须保留原文件的备注行，不能重写时丢掉）
         string file = Path.Combine(RecordsDir, date.ToString("yyyy-MM-dd") + ".md");
         Dictionary<string, string[]> data = new Dictionary<string, string[]>();
+        Dictionary<string, string> noteMap = new Dictionary<string, string>();
         if (File.Exists(file))
         {
+            string lastKey = null;
             foreach (string line in File.ReadAllLines(file, Encoding.UTF8))
             {
+                string head = line.TrimStart();
+                if (head.StartsWith("备注：") && lastKey != null)
+                {
+                    noteMap[lastKey] = head.Substring(3).Trim();
+                    continue;
+                }
                 string t = line.Trim();
                 if (!t.StartsWith("- ")) continue;
                 string rest = t.Substring(2);
                 int sp = rest.IndexOf(' ');
                 string key = sp > 0 ? rest.Substring(0, sp) : rest;
                 if (!boxes.ContainsKey(key)) continue;
+                lastKey = key;
                 string body = sp > 0 ? rest.Substring(sp + 1).TrimStart() : "";
                 string tg, pj, content;
                 ParseSlotBody(body, out tg, out pj, out content);
@@ -2484,16 +2712,20 @@ public class WorkLogWidget : Form
         foreach (var s in slots)
         {
             string[] cur;
-            if (!data.TryGetValue(s.Key, out cur)) continue;
-            string tg = cur[0];
-            string content = cur[1];
-            string pj = cur[2];
-            if (content.Length == 0 && tg.Length == 0 && pj.Length == 0) continue;
+            bool hasData = data.TryGetValue(s.Key, out cur);
+            string note;
+            bool hasNote = noteMap.TryGetValue(s.Key, out note) && !string.IsNullOrEmpty(note);
+            if (!hasData && !hasNote) continue;
+            string tg = hasData ? cur[0] : "";
+            string content = hasData ? cur[1] : "";
+            string pj = hasData ? cur[2] : "";
+            if (content.Length == 0 && tg.Length == 0 && pj.Length == 0 && !hasNote) continue;
             string tagPart = tg.Length > 0 ? "[" + tg + "] " : "";
             string projPart = pj.Length > 0 ? "{" + pj + "} " : "";
             sb.AppendLine("- " + s.Key + " " + tagPart + projPart + content);
+            if (hasNote) sb.AppendLine("  备注：" + note);
         }
-        File.WriteAllText(file, sb.ToString(), new UTF8Encoding(true));
+        WriteAtomic(file, sb.ToString(), true);
     }
 
     private void BuildHeaderMenu()
@@ -2560,9 +2792,21 @@ public class WorkLogWidget : Form
             dropDown.Close();
         };
 
-        // 定位弹出位置：出现在组件左侧
+        // 每次点击日期的弹出日历用完即释放，避免反复点日期累积窗口/GDI 句柄
+        dropDown.Closed += delegate
+        {
+            try
+            {
+                if (this.IsHandleCreated)
+                    this.BeginInvoke((System.Windows.Forms.MethodInvoker)delegate { try { dropDown.Dispose(); } catch { } });
+            }
+            catch { }
+        };
+
+        // 定位弹出位置：出现在组件左侧（按窗口所在屏幕的工作区判断边界，
+        // 原来固定用 PrimaryScreen，窗口挪到扩展屏后日历会跑到主屏或出屏外）
         Point pt = anchor.PointToScreen(new Point(-cal.Width - 4, 0));
-        Rectangle wa = Screen.PrimaryScreen.WorkingArea;
+        Rectangle wa = Screen.FromControl(anchor).WorkingArea;
         if (pt.X < wa.Left) pt.X = wa.Left + 4;
         if (pt.Y + cal.Height > wa.Bottom) pt.Y = wa.Bottom - cal.Height - 4;
         if (pt.Y < wa.Top) pt.Y = wa.Top + 4;
@@ -2674,9 +2918,23 @@ public class WorkLogWidget : Form
 
     // 对话框坐标基准：9.5pt @96dpi 时字体约 17px 高；高 DPI（如 150%）下字体约 26px 高，
     // 写死的 24px 按钮就装不下文字了，所以管理窗内所有写死坐标统一按字体比例缩放
+    // （跨屏 DPI 变化后还要再乘 DpiRel，见 DpiRel 属性）
     private int Ds(int v)
     {
-        return (int)Math.Round(v * (baseFont.Height / 17f));
+        if (dsBase < 0f) dsBase = (baseFont != null ? baseFont.Height : 17f) / 17f;
+        return (int)Math.Round(v * dsBase * DpiRel);
+    }
+
+    // 当前屏幕 DPI 相对启动时所在屏幕 DPI 的倍率（跨屏移动时累计变化）
+    private float DpiRel
+    {
+        get { return (baseDpi > 0 && uiDpi > 0) ? uiDpi / (float)baseDpi : 1f; }
+    }
+
+    // 备注展开时给行增加的高度（设计值 50px，按 DPI 缩放）
+    private int NoteExtraHeight
+    {
+        get { return (int)Math.Round(50 * DpiRel); }
     }
 
     // 遍历"工作记录"目录下所有 md：kind 为 "tag"/"project"，
@@ -2732,7 +2990,7 @@ public class WorkLogWidget : Form
                 files++;
                 if (apply)
                 {
-                    try { File.WriteAllLines(file, lines, new UTF8Encoding(true)); }
+                    try { WriteAtomicLines(file, lines, true); }
                     catch { }
                 }
             }
@@ -2797,8 +3055,27 @@ public class WorkLogWidget : Form
             projectMeta[newName] = meta;
             SaveProjectMeta();
         }
+
+        // 阶段历史 / 节点历史同样以项目名为键，不改名的话改名后甘特图、时间线里的阶段记录会全部"消失"（留在旧键下）
+        List<StageEvent> sh;
+        if (stageHistory.TryGetValue(oldName, out sh))
+        {
+            stageHistory.Remove(oldName);
+            stageHistory[newName] = sh;
+            SaveStageHistory();
+        }
+        List<NodeEvent> nh;
+        if (nodeHistory.TryGetValue(oldName, out nh))
+        {
+            nodeHistory.Remove(oldName);
+            nodeHistory[newName] = nh;
+            SaveNodeHistory();
+        }
+        RefreshStageLogExcel();
+
         projDirty = true;
         if (currentPage == 1) RefreshProjectPage();
+        else if (currentPage == 2) RefreshTimelinePage();
     }
 
     // 三选一对话框：返回 0=第一个按钮，1=第二个按钮，-1=取消/关闭
@@ -3236,6 +3513,15 @@ public class WorkLogWidget : Form
                 ClearProjectFromRecords(v);
                 RefreshProjectBoxes();
                 RewriteAllRecords("project", v, null, true);
+                // 阶段/节点历史与项目元数据一并清掉，避免以后新建同名项目时把旧数据"复活"
+                projectMeta.Remove(v);
+                stageHistory.Remove(v);
+                nodeHistory.Remove(v);
+                SaveProjectMeta();
+                SaveStageHistory();
+                SaveNodeHistory();
+                RefreshStageLogExcel();
+                projDirty = true;
             }
             else
             {
@@ -3415,7 +3701,7 @@ public class WorkLogWidget : Form
         topBar.Controls.Add(menuBtn);
         topBar.Controls.Add(closeBtn);
 
-        // 筛选栏：年份 / 月份 / 结题状态
+        // 筛选栏：年份 / 结题状态
         int fh = slotFont.Height;
         int ctrlH = Math.Max(fh + 6, 26);
         Panel filterBar = new Panel();
@@ -3448,14 +3734,6 @@ public class WorkLogWidget : Form
         projYearBox.SelectedIndexChanged += delegate { if (!filterLoading) RefreshProjectPage(); };
         filterBar.Controls.Add(projYearBox);
         fx += Ds(88) + Ds(8);
-
-        projMonthBox = MakeFilterCombo(fx, fy, Ds(80), ctrlH);
-        projMonthBox.Items.Add("全部月份");
-        for (int m = 1; m <= 12; m++) projMonthBox.Items.Add(m + "月");
-        projMonthBox.SelectedIndex = 0;
-        projMonthBox.SelectedIndexChanged += delegate { if (!filterLoading) RefreshProjectPage(); };
-        filterBar.Controls.Add(projMonthBox);
-        fx += Ds(80) + Ds(8);
 
         projStatusBox = MakeFilterCombo(fx, fy, Ds(88), ctrlH);
         projStatusBox.Items.Add("未结题");
@@ -3611,35 +3889,82 @@ public class WorkLogWidget : Form
             }
 
             int added = 0, updated = 0;
+            List<string> header = null;
             bool first = true;
+            HashSet<string> resetStage = new HashSet<string>();
+            Dictionary<string, List<StageEvent>> oldHist = new Dictionary<string, List<StageEvent>>();
             foreach (XmlNode row in rows)
             {
-                if (first) { first = false; continue; } // 跳过表头
-                XmlNodeList cells = row.SelectNodes("x:Cell", ns);
-                if (cells == null || cells.Count < 1) continue;
-                string name = GetCellText(cells[0]).Trim();
+                List<string> cells = GetRowCells(row, ns);
+                if (first)
+                {
+                    first = false;
+                    header = cells;
+                    if (FindCol(header, "项目名称", -1) >= 0) continue; // 跳过表头
+                    header = null;
+                }
+                string name = CellAt(cells, FindCol(header, "项目名称", 0));
                 if (name.Length == 0) continue;
 
-                string stage = cells.Count > 1 ? GetCellText(cells[1]).Trim() : "";
-                string stageEnd = cells.Count > 2 ? GetCellText(cells[2]).Trim() : "";
-                string node = cells.Count > 3 ? GetCellText(cells[3]).Trim() : "";
-                string nodeTime = cells.Count > 4 ? GetCellText(cells[4]).Trim() : "";
-                string concl = cells.Count > 5 ? GetCellText(cells[5]).Trim() : "";
-                string created = cells.Count > 6 ? GetCellText(cells[6]).Trim() : "";
+                string stage = CellAt(cells, FindCol(header, "阶段", 1));
+                string start = CellAt(cells, FindCol(header, "开始时间", 2));
+                string end = CellAt(cells, FindCol(header, "结束时间", 3));
+                string node = CellAt(cells, FindCol(header, "下个节点名称", 4));
+                string nodeTime = CellAt(cells, FindCol(header, "下个节点时间", 5));
+                string concl = CellAt(cells, FindCol(header, "结题情况", 6));
+                string created = CellAt(cells, FindCol(header, "创建时间", 7));
 
                 if (!projects.Contains(name)) { projects.Add(name); added++; }
                 ProjectMeta m = GetMeta(name);
                 m.Stage = stage;
-                m.StageEnd = stageEnd;
+                m.Conclusion = concl;
+                m.StageEnd = IsArchived(m) ? end : "";
                 m.Node = node;
                 m.NodeTime = nodeTime;
-                m.Conclusion = concl;
                 if (!string.IsNullOrEmpty(created)) m.Created = created;
                 updated++;
+
+                // 导出文件里同一个项目有多行时就是它的完整阶段历史，按导入内容重建（保留同名同开始事件的锁定标记）
+                if (stage.Length > 0)
+                {
+                    List<StageEvent> hist;
+                    if (!stageHistory.TryGetValue(name, out hist))
+                    {
+                        hist = new List<StageEvent>();
+                        stageHistory[name] = hist;
+                    }
+                    List<StageEvent> old;
+                    if (resetStage.Add(name))
+                    {
+                        old = new List<StageEvent>(hist);
+                        oldHist[name] = old;
+                        hist.Clear();
+                    }
+                    else
+                    {
+                        oldHist.TryGetValue(name, out old);
+                    }
+                    StageEvent ev = new StageEvent { Stage = stage, Start = start, End = end };
+                    if (old != null)
+                    {
+                        foreach (StageEvent oe in old)
+                        {
+                            if (oe.Stage == stage && oe.Start == start)
+                            {
+                                ev.StartLock = oe.StartLock;
+                                ev.EndLock = oe.EndLock;
+                                break;
+                            }
+                        }
+                    }
+                    hist.Add(ev);
+                }
             }
 
             SaveProjects();
             SaveProjectMeta();
+            SaveStageHistory();
+            RefreshStageLogExcel();
             RefreshProjectBoxes();
             projDirty = true;
             if (currentPage == 1) RefreshProjectPage();
@@ -3738,11 +4063,29 @@ public class WorkLogWidget : Form
         kanbanPage.Controls.Add(topBar);
     }
 
+    // 释放并移除全部子控件。
+    // Controls.Clear() 只是解除引用，控件的窗口句柄、字体等 GDI 资源要等 GC 终结才归还，
+    // 频繁重建页面（切页、改筛选、删除阶段）会不断累积句柄，最终表现为越用越卡。
+    private static void DisposeChildren(Control parent)
+    {
+        if (parent == null) return;
+        int n = parent.Controls.Count;
+        if (n == 0) return;
+        Control[] kids = new Control[n];
+        for (int i = 0; i < n; i++) kids[i] = parent.Controls[i];
+        parent.Controls.Clear();
+        for (int i = 0; i < kids.Length; i++)
+        {
+            try { kids[i].Dispose(); }
+            catch { }
+        }
+    }
+
     private void RefreshKanbanPage()
     {
         if (kanbanBody == null) return;
         kanbanBody.PerformLayout();
-        kanbanBody.Controls.Clear();
+        DisposeChildren(kanbanBody);
 
         int contentW = kanbanBody.ClientSize.Width - 32;
         if (contentW < 300) contentW = 300;
@@ -3913,6 +4256,21 @@ public class WorkLogWidget : Form
         timelinePage.Controls.Add(topBar);
     }
 
+    // 在控件自身的事件回调里直接重建页面，会把正在派发消息的那个控件 Dispose 掉，
+    // 后续 WinForms 内部的鼠标/键盘处理就会访问已释放对象。改为消息循环下一轮再重建。
+    private void BeginRefreshTimeline()
+    {
+        if (IsDisposed || !IsHandleCreated) return;
+        try
+        {
+            this.BeginInvoke((MethodInvoker)delegate
+            {
+                if (!IsDisposed) RefreshTimelinePage();
+            });
+        }
+        catch { }
+    }
+
     private void RefreshTimelinePage()
     {
         if (timelineBody == null || timelineFilterBox == null) return;
@@ -3920,7 +4278,7 @@ public class WorkLogWidget : Form
         timelineLoading = true;
         try
         {
-            timelineBody.Controls.Clear();
+            DisposeChildren(timelineBody);
 
             string cur = timelineFilterBox.SelectedItem as string;
             timelineFilterBox.Items.Clear();
@@ -4022,7 +4380,7 @@ public class WorkLogWidget : Form
                             }
                             SaveStageHistory();
                             RefreshStageLogExcel();
-                            RefreshTimelinePage();
+                            BeginRefreshTimeline();
                         };
                         timelineBody.Controls.Add(stLb);
                         timelineBody.Controls.Add(sDp);
@@ -4162,7 +4520,7 @@ public class WorkLogWidget : Form
                                 if (nds.Count == 0) nodeHistory.Remove(capturedPr);
                             }
                             SaveNodeHistory();
-                            RefreshTimelinePage();
+                            BeginRefreshTimeline();
                         };
 
                         timelineBody.Controls.Add(nCb);
@@ -4197,7 +4555,7 @@ public class WorkLogWidget : Form
                         }
                         nds.Add(new NodeEvent { Node = "", Time = DateTime.Now.ToString("yyyy-MM-dd HH:mm") });
                         SaveNodeHistory();
-                        RefreshTimelinePage();
+                        BeginRefreshTimeline();
                     };
                     timelineBody.Controls.Add(addNodeBtn);
                     y += ctrlH + 8;
@@ -4230,6 +4588,11 @@ public class WorkLogWidget : Form
     }
 
     private void GenerateGantt()
+    {
+        WithDayCache(delegate { GenerateGanttCore(); });
+    }
+
+    private void GenerateGanttCore()
     {
         DateTime today = DateTime.Now.Date;
         List<string> rowProjects = new List<string>();
@@ -4296,6 +4659,7 @@ public class WorkLogWidget : Form
 
         int leftW = 150;
         int rowH = 46;
+        if (rowProjects.Count > 50) rowH = Math.Max(18, 2300 / rowProjects.Count);   // 项目很多时压缩行高，避免位图过大
         int padX = 16;
         int chartX0 = padX + leftW;
 
@@ -4311,6 +4675,16 @@ public class WorkLogWidget : Form
         if (dayW < 4) dayW = 4;
 
         int chartW = days * dayW;
+        // 年份跨度很大时限制总宽度，避免创建上百 MB 的位图导致卡顿/OOM
+        const int MaxChartW = 8000;
+        if (chartW > MaxChartW)
+        {
+            chartW = MaxChartW;
+            dayW = Math.Max(1, chartW / Math.Max(1, days));
+            int needStep = (int)Math.Ceiling(50.0 / Math.Max(0.05, (double)chartW / Math.Max(1, days)));
+            if (needStep > labelStep) labelStep = needStep;
+        }
+        double pxPerDay = (double)chartW / Math.Max(1, days);
         int width = padX + leftW + chartW + padX;
 
         // 阶段 → 颜色（按首次出现顺序）；图例按「阶段」而非「项目」
@@ -4377,7 +4751,7 @@ public class WorkLogWidget : Form
                     // 日期刻度
                     for (int d = 0; d <= days; d++)
                     {
-                        int x = chartX0 + d * dayW;
+                        int x = chartX0 + (int)Math.Round(d * pxPerDay);
                         if (d % labelStep == 0)
                         {
                             g.DrawLine(gridPen, x, axisY, x, chartBottom);
@@ -4389,7 +4763,7 @@ public class WorkLogWidget : Form
                     // 今日竖线（标签放图表下方，避免与标题/时间轴重叠）
                     if (today >= minD && today <= maxD)
                     {
-                        int tx = chartX0 + (int)Math.Round((today - minD).TotalDays * dayW);
+                        int tx = chartX0 + (int)Math.Round((today - minD).TotalDays * pxPerDay);
                         g.DrawLine(todayPen, tx, axisY, tx, chartBottom);
                         g.DrawString("今天", sf, todayBrush, tx - 12, chartBottom + 2);
                     }
@@ -4408,9 +4782,9 @@ public class WorkLogWidget : Form
                         {
                             Color c;
                             if (!stageColor.TryGetValue(seg.Stage, out c)) continue;
-                            int x1 = chartX0 + (int)Math.Round((seg.Start - minD).TotalDays * dayW);
-                            int x2 = chartX0 + (int)Math.Round((seg.End - minD).TotalDays * dayW);
-                            if (x2 <= x1) x2 = x1 + dayW;
+                            int x1 = chartX0 + (int)Math.Round((seg.Start - minD).TotalDays * pxPerDay);
+                            int x2 = chartX0 + (int)Math.Round((seg.End - minD).TotalDays * pxPerDay);
+                            if (x2 <= x1) x2 = x1 + Math.Max(2, (int)Math.Round(pxPerDay));
                             int w = x2 - x1;
                             Rectangle rect = new Rectangle(x1, y + 6, w, 18);
                             using (GraphicsPath gp = RoundedRect(rect.X, rect.Y, rect.Width, rect.Height, 6))
@@ -4438,7 +4812,7 @@ public class WorkLogWidget : Form
                                 {
                                     DateTime nt;
                                     if (string.IsNullOrEmpty(ne.Time) || !DateTime.TryParse(ne.Time, out nt)) continue;
-                                    int nx = chartX0 + (int)Math.Round((nt - minD).TotalDays * dayW);
+                                    int nx = chartX0 + (int)Math.Round((nt - minD).TotalDays * pxPerDay);
                                     if (nx < chartX0 - 3 || nx > chartX0 + chartW + 3) continue;
                                     int nr = 5;
                                     g.DrawEllipse(nodePen, nx - nr, y + 12, nr * 2, nr * 2);
@@ -4524,11 +4898,12 @@ public class WorkLogWidget : Form
             string file = Path.Combine(RecordsDir, d.ToString("yyyy-MM-dd") + ".md");
             if (!File.Exists(file)) continue;
 
-            Dictionary<string, string> contents = new Dictionary<string, string>();
-            Dictionary<string, string> tMap = new Dictionary<string, string>();
-            Dictionary<string, string> nMap = new Dictionary<string, string>();
-            Dictionary<string, string> pMap = new Dictionary<string, string>();
-            try { ParseRecordFile(file, contents, tMap, nMap, pMap); } catch { continue; }
+            ParsedDay pd;
+            try { pd = GetParsedDay(file); } catch { continue; }
+            Dictionary<string, string> contents = pd.Contents;
+            Dictionary<string, string> tMap = pd.Tag;
+            Dictionary<string, string> nMap = pd.Note;
+            Dictionary<string, string> pMap = pd.Proj;
 
             bool dayHas = false;
             foreach (SlotInfo s in slots)
@@ -4657,35 +5032,41 @@ public class WorkLogWidget : Form
         f.Text = "项目阶段复盘";
         f.Icon = this.Icon;
         f.ShowIcon = true;
-        f.Size = new Size(680, 760);
-        f.MinimumSize = new Size(480, 420);
+        f.Size = new Size((int)Math.Round(680 * DpiRel), (int)Math.Round(760 * DpiRel));
+        f.MinimumSize = new Size((int)Math.Round(480 * DpiRel), (int)Math.Round(420 * DpiRel));
         f.StartPosition = FormStartPosition.CenterParent;
         f.MinimizeBox = false;
         f.BackColor = Color.FromArgb(245, 250, 255);
-        f.Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Regular);
+        Font stageDialogFont = new Font("Microsoft YaHei UI", 9f * DpiRel, FontStyle.Regular);
+        f.Font = stageDialogFont;
+        f.Disposed += delegate { try { stageDialogFont.Dispose(); } catch { } };
         f.AutoScaleMode = AutoScaleMode.None;
 
         int fs = f.Font.Height;
-        int btnH = Math.Max(fs + 10, 28);
 
         Panel top = new Panel();
         top.Dock = DockStyle.Top;
-        top.Height = btnH + 18;
+        top.Height = 42;
         top.BackColor = Color.FromArgb(235, 245, 255);
 
         Label lb = new Label();
         lb.Text = "项目：";
         lb.AutoSize = true;
-        lb.Location = new Point(10, 9);
         lb.UseCompatibleTextRendering = false;
         lb.TextAlign = ContentAlignment.MiddleLeft;
 
         ComboBox cb = new ComboBox();
         cb.DropDownStyle = ComboBoxStyle.DropDownList;
-        cb.Bounds = new Rectangle(56, 6, 240, btnH);
+        cb.Width = 240;
         cb.Items.Add("全部项目");
         foreach (string pr in projects) cb.Items.Add(pr);
         cb.SelectedIndex = 0;
+        // DropDownList 高度固定，按 PreferredHeight 垂直居中
+        int comboH = cb.PreferredHeight;
+        lb.Location = new Point(10, (top.Height - lb.PreferredHeight) / 2);
+        cb.Location = new Point(lb.Right + 6, (top.Height - comboH) / 2);
+        top.Controls.Add(lb);
+        top.Controls.Add(cb);
 
         Dictionary<string, int> pieData = null;
         int pieTotalMin = 0;
@@ -4709,14 +5090,14 @@ public class WorkLogWidget : Form
             DrawStagePie(e.Graphics, (Panel)s, pieData, pieTotalMin);
         };
 
-        top.Controls.Add(lb);
-        top.Controls.Add(cb);
         f.Controls.Add(rtb);
         f.Controls.Add(piePanel);
         f.Controls.Add(top);
 
         Action render = delegate
         {
+            WithDayCache(delegate
+            {
             string sel = cb.SelectedItem as string;
             string proj = (sel == null || sel == "全部项目") ? null : sel;
             BuildStageReviewReport(rtb, proj);
@@ -4749,6 +5130,7 @@ public class WorkLogWidget : Form
                 piePanel.Visible = true;
                 piePanel.Invalidate();
             }
+            });
         };
 
         cb.SelectedIndexChanged += delegate { render(); };
@@ -4875,7 +5257,7 @@ public class WorkLogWidget : Form
         projFlow.PerformLayout();
         RefreshFilterOptions();
         projFlow.SuspendLayout();
-        projFlow.Controls.Clear();
+        DisposeChildren(projFlow);
 
         List<string> visible = new List<string>();
         foreach (string pr in projects)
@@ -4942,30 +5324,21 @@ public class WorkLogWidget : Form
         if (st == "未结题" && arch) return false;
         if (st == "已结题" && !arch) return false;
 
-        int year = -1, month = -1;
+        int year = -1;
         if (projYearBox != null && projYearBox.SelectedIndex > 0)
         {
             int y; if (int.TryParse(projYearBox.SelectedItem as string, out y)) year = y;
         }
-        if (projMonthBox != null && projMonthBox.SelectedIndex > 0)
-        {
-            string ms = projMonthBox.SelectedItem as string;
-            if (ms != null && ms.Length > 1 && ms[ms.Length - 1] == '月')
-            {
-                int mm; if (int.TryParse(ms.Substring(0, ms.Length - 1), out mm)) month = mm;
-            }
-        }
-        if (year < 0 && month < 1) return true;   // 未按时间筛选
+        if (year < 0) return true;   // 未按年份筛选
 
-        return DateMatchesFilter(m.StageEnd, year, month) || DateMatchesFilter(m.NodeTime, year, month);
+        return DateMatchesFilter(m.StageEnd, year) || DateMatchesFilter(m.NodeTime, year);
     }
 
-    private bool DateMatchesFilter(string ds, int year, int month)
+    private bool DateMatchesFilter(string ds, int year)
     {
         DateTime d;
         if (string.IsNullOrEmpty(ds) || !DateTime.TryParse(ds, out d)) return false;
         if (year >= 0 && d.Year != year) return false;
-        if (month >= 1 && d.Month != month) return false;
         return true;
     }
 
@@ -5173,7 +5546,17 @@ public class WorkLogWidget : Form
         Label tLabel = MakeFieldLabel("节点时间", col2LabelX, ry, labelW, ctrlH);
         CheckBox nodeLock = MakeLockBox(col2CtrlX, ry, ctrlH);
         DateTimePicker nodeDp = MakeDatePicker(col2CtrlX + lockW + lockGap, ry, rightCtrlW - lockW - lockGap, ctrlH, meta.NodeTime,
-            delegate (string v) { meta.NodeTime = v; SaveProjectMeta(); });
+            delegate (string v)
+            {
+                meta.NodeTime = v;
+                SaveProjectMeta();
+                // 节点已勾选记入时间线时，改节点时间要同步进节点历史，否则甘特图/时间线上的节点时间不会跟着变
+                string nName = nodeCb.Text.Trim();
+                if (nodeLock.Checked && nName.Length > 0)
+                    AddOrUpdateNodeEvent(name, nName, v);
+            });
+        // 初始化勾选状态：检查是否已有该节点的记录且时间匹配（先置初值再挂事件，避免渲染卡片时就触发一次写入）
+        nodeLock.Checked = HasNodeRecord(name, meta.Node, meta.NodeTime);
         // 复选框勾选时记录/更新节点，取消勾选时删除节点记录
         nodeLock.CheckedChanged += delegate
         {
@@ -5190,8 +5573,6 @@ public class WorkLogWidget : Form
                 RemoveNodeEvent(name, nodeCb.Text.Trim());
             }
         };
-        // 初始化勾选状态：检查是否已有该节点的记录且时间匹配
-        nodeLock.Checked = HasNodeRecord(name, meta.Node, meta.NodeTime);
 
         card.Controls.Add(nLabel); card.Controls.Add(nodeCb); card.Controls.Add(nodeAddBtn);
         card.Controls.Add(tLabel); card.Controls.Add(nodeLock); card.Controls.Add(nodeDp);
@@ -5210,10 +5591,11 @@ public class WorkLogWidget : Form
             stageCb.Enabled = !arch;
             nodeCb.Enabled = !arch;
             nodeAddBtn.Enabled = !arch;
-            nodeDp.Enabled = !arch;
             nodeLock.Enabled = !arch;
-            startDp.Enabled = !arch;
-            endDp.Enabled = !arch;
+            nodeDp.Enabled = !arch && !nodeLock.Checked;
+            // 锁定的日期框始终保持不可编辑（之前这里无条件放开，锁了也会被重新启用）
+            startDp.Enabled = !arch && !startLock.Checked;
+            endDp.Enabled = !arch && !endLock.Checked;
         };
         conclCb.SelectedIndexChanged += delegate { applyArchive(); };
         applyArchive();
@@ -5233,7 +5615,7 @@ public class WorkLogWidget : Form
         SaveProjects();
         RefreshProjectBoxes();
         projDirty = true;
-        RefreshProjectPage();
+        this.BeginInvoke((System.Windows.Forms.MethodInvoker)delegate { RefreshProjectPage(); });
     }
 
     // 置顶：把项目移到列表最前面
@@ -5246,7 +5628,7 @@ public class WorkLogWidget : Form
         SaveProjects();
         RefreshProjectBoxes();
         projDirty = true;
-        RefreshProjectPage();
+        this.BeginInvoke((System.Windows.Forms.MethodInvoker)delegate { RefreshProjectPage(); });
     }
 
     // 自绘三角箭头按钮（保证 ▲▼ 大小一致）：kind 0=置顶(顶横线+上三角) 1=上移 2=下移
@@ -5305,7 +5687,11 @@ public class WorkLogWidget : Form
             }
         };
         p.Click += delegate { onClick(); };
-        if (toolTip != null) toolTip.SetToolTip(p, tip);
+        if (toolTip != null)
+        {
+            toolTip.SetToolTip(p, tip);
+            p.Disposed += delegate { try { toolTip.SetToolTip(p, null); } catch { } };
+        }
         return p;
     }
 
@@ -5440,7 +5826,7 @@ public class WorkLogWidget : Form
 
     private void SaveOneLabelList(string file, List<string> list)
     {
-        try { File.WriteAllLines(file, list.ToArray(), new UTF8Encoding(true)); }
+        try { WriteAtomicLines(file, list.ToArray(), false); }
         catch { }
     }
 
@@ -5573,7 +5959,7 @@ public class WorkLogWidget : Form
                   .Append(SanitizeField(m.Conclusion)).Append('\t')
                   .Append(SanitizeField(m.Created)).Append("\r\n");
             }
-            File.WriteAllText(ProjectMetaFile, sb.ToString(), new UTF8Encoding(true));
+            WriteAtomic(ProjectMetaFile, sb.ToString(), false);
         }
         catch { }
     }
@@ -5629,7 +6015,7 @@ public class WorkLogWidget : Form
                       .Append(e.StartLock ? "1" : "0").Append('\t')
                       .Append(e.EndLock ? "1" : "0").Append("\r\n");
             }
-            File.WriteAllText(StageHistoryFile, sb.ToString(), new UTF8Encoding(true));
+            WriteAtomic(StageHistoryFile, sb.ToString(), false);
         }
         catch { }
     }
@@ -5674,7 +6060,7 @@ public class WorkLogWidget : Form
                       .Append(SanitizeField(e.Time)).Append('\t')
                       .Append(e.Locked ? "1" : "0").Append("\r\n");
             }
-            File.WriteAllText(NodeHistoryFile, sb.ToString(), new UTF8Encoding(true));
+            WriteAtomic(NodeHistoryFile, sb.ToString(), false);
         }
         catch { }
     }
@@ -5875,7 +6261,7 @@ public class WorkLogWidget : Form
             sb.AppendLine("  </Table>");
             sb.AppendLine(" </Worksheet>");
             sb.AppendLine("</Workbook>");
-            File.WriteAllText(file, sb.ToString(), new UTF8Encoding(true));
+            WriteAtomic(file, sb.ToString(), false);
         }
         catch { }
     }
@@ -5989,6 +6375,13 @@ public class WorkLogWidget : Form
         nb.Bounds = new Rectangle(contentX, rowH + 2, contentW, fs * 2 + 8);
         nb.Font = slotFont;
         nb.Leave += delegate { SaveNote(noteKey); };
+        nb.TextChanged += delegate
+        {
+            if (loading || collapsingNote) return;
+            string curNote;
+            if (!notes.TryGetValue(noteKey, out curNote)) curNote = "";
+            if ((nb.Text ?? "") != curNote) { dirty = true; lastEditTime = DateTime.Now; }
+        };
         nb.KeyDown += delegate (object s, KeyEventArgs e)
         {
             if (e.KeyCode == Keys.Enter && !e.Control) { e.SuppressKeyPress = true; SaveNote(noteKey); }
@@ -6170,17 +6563,18 @@ public class WorkLogWidget : Form
         // 保存滚动位置，避免 AutoScroll 自动调整导致整体偏移
         Point savedScroll = listPanel.AutoScrollPosition;
 
-        row.Height += 50;
+        row.Height += NoteExtraHeight;
         string existing;
         nb.Text = notes.TryGetValue(key, out existing) ? existing : "";
         nb.Visible = true;
         nb.BackColor = Color.White;
         Label plus = plusButtons[key];
         if (plus != null) plus.Text = "\u2212"; // 减号
-        ShiftRowsBelow(key, 50);
+        ShiftRowsBelow(key, NoteExtraHeight);
 
-        // 恢复滚动位置（直接赋值，AutoScrollPosition 本身就是负值）
-        listPanel.AutoScrollPosition = savedScroll;
+        // 恢复滚动位置：AutoScrollPosition 的 getter 返回的是负值，而 setter 要的是正值（绝对值），
+        // 直接回赋会把滚动条重置回顶部，展开备注时界面"跳"到最上面
+        listPanel.AutoScrollPosition = new Point(-savedScroll.X, -savedScroll.Y);
 
         nb.Focus();
         nb.SelectionStart = nb.Text.Length;
@@ -6211,11 +6605,11 @@ public class WorkLogWidget : Form
         {
             Point savedScroll = listPanel.AutoScrollPosition;
             nb.Visible = false;
-            row.Height -= 50;
+            row.Height -= NoteExtraHeight;
             Label plus = plusButtons[key];
             if (plus != null) plus.Text = "+";
-            ShiftRowsBelow(key, -50);
-            listPanel.AutoScrollPosition = savedScroll;
+            ShiftRowsBelow(key, -NoteExtraHeight);
+            listPanel.AutoScrollPosition = new Point(-savedScroll.X, -savedScroll.Y);
         }
         finally
         {
@@ -6268,13 +6662,74 @@ public class WorkLogWidget : Form
         return names[(int)d.DayOfWeek];
     }
 
+    // ---------- 原子写入 / 控件释放 公共工具 ----------
+    // 先写同目录临时文件再整体替换，避免断电/崩溃时把原文件写坏成空文件或半截文件
+    private static void WriteAtomic(string path, string content, bool keepBackup)
+    {
+        string dir = Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+        string tmp = path + ".tmp";
+        File.WriteAllText(tmp, content, new UTF8Encoding(true));
+        try
+        {
+            if (File.Exists(path))
+            {
+                if (keepBackup)
+                    File.Replace(tmp, path, path + ".bak");
+                else
+                    File.Replace(tmp, path, null);
+            }
+            else
+            {
+                File.Move(tmp, path);
+            }
+        }
+        catch
+        {
+            // 极端情况下（目标被占用/跨卷）退回覆盖写，至少保证内容写入；最后清理临时文件
+            File.Copy(tmp, path, true);
+            try { File.Delete(tmp); } catch { }
+        }
+    }
+
+    private static void WriteAtomicLines(string path, IEnumerable<string> lines, bool keepBackup)
+    {
+        StringBuilder sb = new StringBuilder();
+        foreach (string l in lines) sb.Append(l).Append("\r\n");
+        WriteAtomic(path, sb.ToString(), keepBackup);
+    }
+
+    // 日期标签宽度只包住日期文字本身，顶栏中间空白区域不再触发日历弹窗
+    private void FitDateLabelWidth()
+    {
+        if (dateLabel == null) return;
+        string txt = dateLabel.Text ?? "";
+        Size sz = TextRenderer.MeasureText(txt, dateLabel.Font,
+            new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+        int w = sz.Width + dateLabel.Padding.Left + dateLabel.Padding.Right + 2;
+        if (dateLabel.Width != w) dateLabel.Width = w;
+    }
+
     private void LoadDay(DateTime date)
     {
+        // 切日期前先保证当前日期已经落盘；保存失败就取消切换，避免把没保存的修改直接丢掉
+        if (!string.IsNullOrEmpty(currentFile) && dirty)
+        {
+            SaveDay();
+            if (dirty)
+            {
+                ShowBalloon("切换日期已取消", "当前日期保存失败，请检查文件是否被占用或磁盘空间");
+                return;
+            }
+        }
+
         loading = true;
         currentDate = date;
         currentFile = Path.Combine(RecordsDir, date.ToString("yyyy-MM-dd") + ".md");
+        loadFailed = false;
         string todayMark = (date == DateTime.Now.Date) ? "（今天）" : "";
         dateLabel.Text = date.ToString("yyyy-MM-dd ") + WeekdayCn(date) + todayMark;
+        FitDateLabelWidth();
         foreach (TextBox tb in boxes.Values) tb.Text = "";
         foreach (ComboBox cb in tagBoxes.Values) cb.SelectedIndex = 0;
         foreach (ComboBox pcb in projectBoxes.Values) pcb.SelectedIndex = 0;
@@ -6285,8 +6740,22 @@ public class WorkLogWidget : Form
 
         if (File.Exists(currentFile))
         {
+            string[] lines = null;
+            try
+            {
+                lines = File.ReadAllLines(currentFile, Encoding.UTF8);
+            }
+            catch (Exception ex)
+            {
+                loadFailed = true;   // 读不到时绝不能用空界面覆盖它
+                try { File.AppendAllText(Path.Combine(BaseDir, "crash.log"), DateTime.Now + " LOAD: " + currentFile + " " + ex + "\r\n"); }
+                catch { }
+                ShowBalloon("读取记录失败", "文件可能被其他程序占用，已暂停自动保存以保护原文件");
+            }
+            if (lines != null)
+            {
             string lastKey = null;
-            foreach (string line in File.ReadAllLines(currentFile, Encoding.UTF8))
+            foreach (string line in lines)
             {
                 string head = line.TrimStart();
                 // 备注行：紧跟所属时段行，格式 "  备注：xxx"
@@ -6324,6 +6793,7 @@ public class WorkLogWidget : Form
                     projectBoxes[key].SelectedItem = project;
                 }
             }
+            }
         }
         dirty = false;
         loading = false;
@@ -6336,8 +6806,20 @@ public class WorkLogWidget : Form
 
     private void SaveDay()
     {
+        if (string.IsNullOrEmpty(currentFile)) return;
+        if (loadFailed)
+        {
+            dirty = false;   // 原文件读取失败过，不拿空界面覆盖，等重新载入成功后再恢复保存
+            return;
+        }
         try
         {
+            // 正在展开编辑的备注框内容不在 notes 里，先同步进来，避免 Ctrl+S / 自动保存时漏掉
+            foreach (var kv in noteBoxes)
+            {
+                if (kv.Value != null && kv.Value.Visible)
+                    notes[kv.Key] = kv.Value.Text ?? "";
+            }
             StringBuilder sb = new StringBuilder();
             sb.AppendLine("# " + currentDate.ToString("yyyy-MM-dd") + " " + WeekdayCn(currentDate) + " 工作记录");
             sb.AppendLine();
@@ -6359,16 +6841,20 @@ public class WorkLogWidget : Form
                     if (hasNote) sb.AppendLine("  备注：" + note);
                 }
             }
-            File.WriteAllText(currentFile, sb.ToString(), new UTF8Encoding(true));
+            WriteAtomic(currentFile, sb.ToString(), true);   // 原子写入并保留同日 .bak
             dirty = false;
         }
         catch (Exception ex)
         {
-            // 保存失败时 dirty 保持 true，下次定时器继续重试；同时通过托盘提示用户
+            // 保存失败时 dirty 保持 true，下次定时器继续重试；托盘提示限频，避免每 2 秒弹一次
             try
             {
-                if (trayIcon != null && trayIcon.Visible)
-                    trayIcon.ShowBalloonTip(3000, "工作记录保存失败", ex.Message, ToolTipIcon.Warning);
+                if (DateTime.Now - lastSaveFailNotify > TimeSpan.FromSeconds(30))
+                {
+                    lastSaveFailNotify = DateTime.Now;
+                    if (trayIcon != null && trayIcon.Visible)
+                        trayIcon.ShowBalloonTip(3000, "工作记录保存失败", ex.Message, ToolTipIcon.Warning);
+                }
             }
             catch { /* 忽略提示失败 */ }
         }
@@ -6449,6 +6935,328 @@ public class WorkLogWidget : Form
         this.Close();
     }
 
+    // ==================== DPI 自适应（每屏独立 DPI） ====================
+    // 界面全部按 96 DPI 的像素坐标手工排版。启动时记下所在屏幕的 DPI（baseDpi）；
+    // 窗口拖到另一个缩放比例的屏幕时，系统会发 WM_DPICHANGED 并附带建议窗口矩形。
+    // 处理步骤：① 窗口挪到系统建议的矩形；② 按 新DPI/旧DPI 的比例把整棵控件树的
+    // 位置、尺寸、内边距和字体缩放一遍；③ 重排记录页右侧列宽。
+    // 这样在 100% / 125% / 150% / 200% 的屏幕之间来回拖动，界面都保持清晰、比例一致。
+
+    private void InitDpi()
+    {
+        if (dpiInit) return;
+        int d = 96;
+        try
+        {
+            uint v = GetDpiForWindow(this.Handle);
+            if (v >= 48 && v <= 960) d = (int)v;
+        }
+        catch
+        {
+            try { using (Graphics g = this.CreateGraphics()) d = (int)Math.Round(g.DpiX); }
+            catch { }
+        }
+        uiDpi = d;
+        baseDpi = d;
+        dpiInit = true;
+        try { lastScreenName = Screen.FromHandle(this.Handle).DeviceName; } catch { }
+    }
+
+    private bool HandleDpiChanged(Message m)
+    {
+        int newDpi = (int)((m.WParam.ToInt64() >> 16) & 0xFFFF);
+        if (newDpi < 48 || newDpi > 960) return false;
+
+        DpiRect r = (DpiRect)Marshal.PtrToStructure(m.LParam, typeof(DpiRect));
+        int w = r.Right - r.Left, h = r.Bottom - r.Top;
+        if (w <= 0 || h <= 0) return false;
+
+        // 保证建议矩形不超出目标屏工作区（跨到更小的屏幕时窗口不至于盖出屏幕外）
+        Rectangle target = new Rectangle(r.Left, r.Top, w, h);
+        Rectangle wa = Screen.FromRectangle(target).WorkingArea;
+        if (target.Width > wa.Width) target.Width = wa.Width;
+        if (target.Height > wa.Height) target.Height = wa.Height;
+        if (target.Bottom > wa.Bottom) target.Y = Math.Max(wa.Top, wa.Bottom - target.Height);
+        if (target.Right > wa.Right) target.X = Math.Max(wa.Left, wa.Right - target.Width);
+
+        int oldDpi = uiDpi > 0 ? uiDpi : 96;
+        float ratio = newDpi / (float)oldDpi;
+        bool sameScale = Math.Abs(ratio - 1f) < 0.0001f;
+
+        uiDpi = newDpi;
+        if (!sameScale)
+        {
+            this.SuspendLayout();
+            try
+            {
+                ScaleChildBounds(this, ratio);
+                ApplyFontScale(DpiRel);
+                FitDateLabelWidth();
+            }
+            finally
+            {
+                this.ResumeLayout(true);
+            }
+            HighlightCurrentSlot(); // 当前时段的加粗字体要换成新比例下的字段字体
+        }
+        // 位置沿用系统建议矩形的锚点，大小和边界再按目标屏分辨率（工作区）与内容自然高度适配一次
+        AdaptToScreen(target, false);
+        this.Invalidate(true);
+        this.Update();
+        return true;
+    }
+
+    // 按当前所在屏幕的可用区域（分辨率减去任务栏等）动态适配窗口：
+    // 宽度取记录页设计宽度（随 DPI 缩放）+ 左侧栏；高度取内容自然高度；
+    // 二者都不超过工作区，放不下时记录页内部出现滚动条。位置超出工作区时夹回屏内。
+    private void AdaptToScreen(Rectangle proposed, bool recenter)
+    {
+        if (adapting || !dpiReady || !dpiInit) return;
+        if (railPanel == null || listPanel == null || rowPanels.Count == 0) return;
+
+        Rectangle wa = Screen.FromRectangle(proposed).WorkingArea;
+        if (wa.Width < 100 || wa.Height < 100) return;
+        float rel = DpiRel;
+        int pad = Math.Max(8, (int)Math.Round(16 * rel));
+
+        // 内容自然高度 = 记录列表各行/分隔线的最下沿（listPanel 内坐标为绝对定位）
+        int contentBottom = 0;
+        foreach (Control c in listPanel.Controls)
+            if (c.Bottom > contentBottom) contentBottom = c.Bottom;
+
+        // 表头 + 自动复制条 + 计时器条 占用的高度（Dock 布局）
+        // 用首次显示的基准高度乘 DPI 比例，避免当前停留在其它页面时 listPanel 尚未布局导致高度算错
+        int chromeH = chromeBase > 0 ? (int)Math.Round(chromeBase * rel) : (this.Height - listPanel.Height);
+        if (chromeH < 0) chromeH = 0;
+        int desiredH = chromeH + contentBottom + (int)Math.Round(8 * rel);
+        int desiredW = (int)Math.Round(680 * rel) + railPanel.Width;
+
+        int maxW = Math.Max(100, wa.Width - pad);
+        int maxH = Math.Max(100, wa.Height - pad);
+        int minW = Math.Min((int)Math.Round(560 * rel), maxW);
+        int minH = Math.Min((int)Math.Round(320 * rel), maxH);
+
+        int w = Math.Min(desiredW, maxW);
+        int h = Math.Min(desiredH, maxH);
+        if (w < minW) w = minW;
+        if (h < minH) h = minH;
+
+        int x = proposed.X, y = proposed.Y;
+        if (recenter)
+        {
+            x = proposed.X + (proposed.Width - w) / 2;
+            y = proposed.Y + (proposed.Height - h) / 2;
+        }
+        if (x + w > wa.Right) x = wa.Right - w;
+        if (x < wa.Left) x = wa.Left;
+        if (y + h > wa.Bottom) y = wa.Bottom - h;
+        if (y < wa.Top) y = wa.Top;
+
+        Rectangle want = new Rectangle(x, y, w, h);
+        adapting = true;
+        try
+        {
+            if (this.Bounds != want)
+            {
+                this.SuspendLayout();
+                this.SetBounds(x, y, w, h);
+                this.ResumeLayout(true);
+            }
+            try { lastScreenName = Screen.FromRectangle(want).DeviceName; } catch { }
+        }
+        finally
+        {
+            adapting = false;
+        }
+
+        LayoutRecordRows();   // 行宽变了，右侧胶囊/文本框列宽跟着重排
+        this.Invalidate(true);
+    }
+
+    // 窗口挪动时检查是否换了屏幕：同为 100% 但分辨率不同（如 1920×1080 → 1366×768）时
+    // 系统不会发 WM_DPICHANGED，这里按新屏工作区再适配一次
+    private void CheckScreenChanged()
+    {
+        if (adapting) return;
+        try
+        {
+            Screen s = Screen.FromHandle(this.Handle);
+            if (s == null) return;
+            if (s.DeviceName == lastScreenName) return;
+            lastScreenName = s.DeviceName;
+            // 延迟到本轮移动消息处理完再改尺寸，避免拖动中连续触发布局
+            this.BeginInvoke((System.Windows.Forms.MethodInvoker)delegate
+            {
+                AdaptToScreen(this.Bounds, false);
+            });
+        }
+        catch { }
+    }
+
+    // 把控件的位置/尺寸/内边距按比例缩放，并递归处理子控件
+    private void ScaleChildBounds(Control parent, float ratio)
+    {
+        foreach (Control c in parent.Controls)
+        {
+            Rectangle b = c.Bounds;
+            int nx = (int)Math.Round(b.X * ratio);
+            int ny = (int)Math.Round(b.Y * ratio);
+            int nw = Math.Max(1, (int)Math.Round(b.Width * ratio));
+            int nh = Math.Max(1, (int)Math.Round(b.Height * ratio));
+            c.Bounds = new Rectangle(nx, ny, nw, nh);
+
+            if (!c.MinimumSize.IsEmpty)
+                c.MinimumSize = new Size(
+                    Math.Max(1, (int)Math.Round(c.MinimumSize.Width * ratio)),
+                    Math.Max(1, (int)Math.Round(c.MinimumSize.Height * ratio)));
+
+            Padding pd = c.Padding;
+            if (pd != Padding.Empty)
+                c.Padding = new Padding(
+                    (int)Math.Round(pd.Left * ratio), (int)Math.Round(pd.Top * ratio),
+                    (int)Math.Round(pd.Right * ratio), (int)Math.Round(pd.Bottom * ratio));
+
+            Padding mg = c.Margin;
+            if (mg != Padding.Empty)
+                c.Margin = new Padding(
+                    (int)Math.Round(mg.Left * ratio), (int)Math.Round(mg.Top * ratio),
+                    (int)Math.Round(mg.Right * ratio), (int)Math.Round(mg.Bottom * ratio));
+
+            DataGridView dgv = c as DataGridView;
+            if (dgv != null) ScaleGridMetrics(dgv, ratio);
+
+            ScaleChildBounds(c, ratio);
+        }
+    }
+
+    private void ScaleGridMetrics(DataGridView dgv, float ratio)
+    {
+        try
+        {
+            dgv.ColumnHeadersHeight = Math.Max(1, (int)Math.Round(dgv.ColumnHeadersHeight * ratio));
+            dgv.RowTemplate.Height = Math.Max(1, (int)Math.Round(dgv.RowTemplate.Height * ratio));
+            foreach (DataGridViewRow row in dgv.Rows)
+                if (row.Height > 0) row.Height = Math.Max(1, (int)Math.Round(row.Height * ratio));
+            foreach (DataGridViewColumn col in dgv.Columns)
+                if (col.Width > 0) col.Width = Math.Max(1, (int)Math.Round(col.Width * ratio));
+        }
+        catch { }
+    }
+
+    // 按 rel（当前 DPI / 启动 DPI）重建字段字体。
+    // 设计基准：9.5 / 10 / 12 / 22 pt；Object 通过引用比较跟踪"已生成"字体，避免继承来的 Font 被重复缩放
+    private void ApplyFontScale(float rel)
+    {
+        if (rel <= 0f) return;
+        const string fam = "Microsoft YaHei UI";
+        Font fBase, fHeader, fSlot, fSlotBold, fClose, fKb;
+        try
+        {
+            fBase = new Font(fam, 9.5f * rel, FontStyle.Regular);
+            fHeader = new Font(fam, 10f * rel, FontStyle.Bold);
+            fSlot = new Font(fam, 9.5f * rel, FontStyle.Regular);
+            fSlotBold = new Font(fam, 9.5f * rel, FontStyle.Bold);
+            fClose = new Font(fam, 12f * rel, FontStyle.Regular);
+            fKb = new Font(fam, 22f * rel, FontStyle.Bold);
+        }
+        catch { return; }
+
+        Dictionary<Font, Font> map = new Dictionary<Font, Font>();
+        if (baseFont != null) map[baseFont] = fBase;
+        if (headerFont != null) map[headerFont] = fHeader;
+        if (slotFont != null) map[slotFont] = fSlot;
+        if (slotFontMedium != null) map[slotFontMedium] = fSlotBold;
+        if (slotFontBold != null) map[slotFontBold] = fSlotBold;
+        if (closeBtnFont != null) map[closeBtnFont] = fClose;
+        if (plusFont != null) map[plusFont] = fSlotBold;
+        if (kanbanBigFont != null) map[kanbanBigFont] = fKb;
+
+        List<Font> produced = new List<Font>();
+        produced.Add(fBase); produced.Add(fHeader); produced.Add(fSlot);
+        produced.Add(fSlotBold); produced.Add(fClose); produced.Add(fKb);
+
+        this.Font = fBase;
+        ApplyFontMap(this, map, rel, produced);
+
+        baseFont = fBase;
+        headerFont = fHeader;
+        slotFont = fSlot;
+        slotFontMedium = fSlotBold;
+        slotFontBold = fSlotBold;
+        closeBtnFont = fClose;
+        plusFont = fSlotBold;
+        kanbanBigFont = fKb;
+
+        if (headerMenu != null) headerMenu.Font = fBase;
+        if (projMenu != null) projMenu.Font = fBase;
+        if (trayMenu != null) trayMenu.Font = fBase;
+        // 旧字段字体不再释放：可能有 DataGridView 单元格样式等未遍历到的引用，量小（每次换屏几个对象），退出时统一随进程回收
+    }
+
+    private static bool FontRefIn(List<Font> list, Font f)
+    {
+        for (int i = 0; i < list.Count; i++)
+            if (object.ReferenceEquals(list[i], f)) return true;
+        return false;
+    }
+
+    private void ApplyFontMap(Control parent, Dictionary<Font, Font> map, float rel, List<Font> produced)
+    {
+        foreach (Control c in parent.Controls)
+        {
+            Font f = c.Font;
+            if (f != null && !FontRefIn(produced, f))
+            {
+                Font nf;
+                if (map.TryGetValue(f, out nf))
+                {
+                    c.Font = nf;
+                }
+                else
+                {
+                    try
+                    {
+                        nf = new Font(f.FontFamily, Math.Max(1f, f.SizeInPoints * rel), f.Style);
+                        map[f] = nf;
+                        produced.Add(nf);
+                        c.Font = nf;
+                    }
+                    catch { }
+                }
+            }
+
+            DataGridView dgv = c as DataGridView;
+            if (dgv != null)
+            {
+                try
+                {
+                    dgv.DefaultCellStyle.Font = FitFont(dgv.DefaultCellStyle.Font, rel, map, produced);
+                    dgv.ColumnHeadersDefaultCellStyle.Font = FitFont(dgv.ColumnHeadersDefaultCellStyle.Font, rel, map, produced);
+                }
+                catch { }
+            }
+
+            ApplyFontMap(c, map, rel, produced);
+        }
+    }
+
+    // 返回按比例缩放后的字体；入参为 null 或已经是新生成的字体时原样返回
+    private Font FitFont(Font old, float rel, Dictionary<Font, Font> map, List<Font> produced)
+    {
+        if (old == null) return null;
+        if (FontRefIn(produced, old)) return old;
+        Font nf;
+        if (map.TryGetValue(old, out nf)) return nf;
+        try
+        {
+            nf = new Font(old.FontFamily, Math.Max(1f, old.SizeInPoints * rel), old.Style);
+            map[old] = nf;
+            produced.Add(nf);
+            return nf;
+        }
+        catch { return old; }
+    }
+
     private const int WM_QUERYENDSESSION = 0x0011;
 
     // 窗口圆角由系统绘制（Windows 11），比拼 Region 平滑
@@ -6461,22 +7269,31 @@ public class WorkLogWidget : Form
             DwmSetWindowAttribute(this.Handle, DWMWA_WINDOW_CORNER_PREFERENCE, ref pref, sizeof(int));
         }
         catch { }
+        InitDpi();
     }
 
-    // 拦截系统关机：先保存记录，超时未更新则暂停关机并提醒
+    // 拦截系统关机 + DPI 变更自适应
     protected override void WndProc(ref Message m)
     {
+        if (m.Msg == WM_DPICHANGED && dpiInit && dpiReady)
+        {
+            bool ok = false;
+            try { ok = HandleDpiChanged(m); }
+            catch { ok = false; }
+            if (ok) { m.Result = IntPtr.Zero; return; }
+        }
         if (m.Msg == WM_QUERYENDSESSION)
         {
+            // 关机/注销时只负责把当前记录落盘，不再拦截系统关机
+            // （以前空闲超过 30 分钟就返回 0 阻止关机，而且只弹一个托盘气泡，用户往往看不到，表现为“关不机/卡住”）
             SaveDay();
-            if (!locked && DateTime.Now - lastEditTime >= TimeSpan.FromMinutes(30))
-            {
-                ShowBalloon("已暂停关机", "今日记录超过 30 分钟未更新，请补充后再关机");
-                m.Result = IntPtr.Zero;
-                return;
-            }
         }
+        bool displayChanged = (m.Msg == WM_DISPLAYCHANGE && dpiInit && dpiReady);
         base.WndProc(ref m);
+        if (m.Msg == WM_MOVE && dpiInit && dpiReady)
+            CheckScreenChanged();
+        else if (displayChanged)
+            AdaptToScreen(this.Bounds, false);   // 分辨率/缩放调整后重新适配窗口
     }
 
     protected override void OnFormClosing(FormClosingEventArgs e)
@@ -6488,17 +7305,45 @@ public class WorkLogWidget : Form
             return;
         }
         SaveDay();
-        if (trayIcon != null) { trayIcon.Visible = false; trayIcon.Dispose(); }
+        StopTimers();
+        if (trayIcon != null) { trayIcon.Visible = false; trayIcon.Dispose(); trayIcon = null; }
+        if (toolTip != null) { toolTip.Dispose(); toolTip = null; }
+        if (headerMenu != null) { headerMenu.Dispose(); headerMenu = null; }
+        if (projMenu != null) { projMenu.Dispose(); projMenu = null; }
         DisposeFonts();
         base.OnFormClosing(e);
     }
 
+    // 退出时停掉所有定时器，避免句柄和回调随进程残留
+    private void StopTimers()
+    {
+        System.Windows.Forms.Timer[] ts = new System.Windows.Forms.Timer[]
+        {
+            saveTimer, tickTimer, rolloverTimer, observeTimer, remindTimer, timerTick
+        };
+        for (int i = 0; i < ts.Length; i++)
+        {
+            if (ts[i] == null) continue;
+            try { ts[i].Stop(); ts[i].Dispose(); } catch { }
+        }
+        saveTimer = null; tickTimer = null; rolloverTimer = null;
+        observeTimer = null; remindTimer = null; timerTick = null;
+    }
+
     private void DisposeFonts()
     {
+        foreach (KeyValuePair<string, Font> kv in reviewFonts)
+        {
+            try { kv.Value.Dispose(); } catch { }
+        }
+        reviewFonts.Clear();
         if (baseFont != null) baseFont.Dispose();
         if (headerFont != null) headerFont.Dispose();
         if (slotFont != null) slotFont.Dispose();
+        if (slotFontMedium != null) slotFontMedium.Dispose();
         if (slotFontBold != null) slotFontBold.Dispose();
         if (closeBtnFont != null) closeBtnFont.Dispose();
+        if (plusFont != null) plusFont.Dispose();
+        if (kanbanBigFont != null) kanbanBigFont.Dispose();
     }
 }
