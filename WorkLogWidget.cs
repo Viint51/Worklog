@@ -122,12 +122,15 @@ public class WorkLogWidget : Form
     }
     private readonly List<string> tags = new List<string>();
     private readonly List<string> projects = new List<string>();
+    // 设为"不显示"的项目：仍在项目管理里保留，但不出现在工作记录页的项目下拉里，避免项目多了列表过长
+    private readonly List<string> hiddenProjects = new List<string>();
     private List<DateTime> holidays = new List<DateTime>();
     private volatile bool holidaysLoaded;
     private List<DateTime> workdays = new List<DateTime>();
     private volatile bool workdaysLoaded;
     private string TagsFile { get { return Path.Combine(BaseDir, "tags.txt"); } }
     private string ProjectsFile { get { return Path.Combine(BaseDir, "projects.txt"); } }
+    private string HiddenProjectsFile { get { return Path.Combine(BaseDir, "hidden_projects.txt"); } }
     private string ProjectMetaFile { get { return Path.Combine(BaseDir, "project_meta.txt"); } }
     private string StageLabelsFile { get { return Path.Combine(BaseDir, "stage_labels.txt"); } }
     private string NodeLabelsFile { get { return Path.Combine(BaseDir, "node_labels.txt"); } }
@@ -318,6 +321,7 @@ public class WorkLogWidget : Form
     {
         LoadTags();
         LoadProjects();
+        LoadHiddenProjects();
         LoadLabelLists();
         LoadProjectMeta();
         LoadStageHistory();
@@ -432,6 +436,36 @@ public class WorkLogWidget : Form
             WriteAtomicLines(ProjectsFile, projects.ToArray(), false);
         }
         catch { }
+    }
+
+    // 只影响工作记录页的项目下拉，不改动项目列表本身
+    private void LoadHiddenProjects()
+    {
+        hiddenProjects.Clear();
+        if (!File.Exists(HiddenProjectsFile)) return;
+        try
+        {
+            foreach (string raw in File.ReadAllLines(HiddenProjectsFile, Encoding.UTF8))
+            {
+                string t = raw.Trim();
+                if (t.Length > 0 && !hiddenProjects.Contains(t)) hiddenProjects.Add(t);
+            }
+        }
+        catch { }
+    }
+
+    private void SaveHiddenProjects()
+    {
+        try
+        {
+            WriteAtomicLines(HiddenProjectsFile, hiddenProjects.ToArray(), false);
+        }
+        catch { }
+    }
+
+    private bool IsProjectHidden(string name)
+    {
+        return !string.IsNullOrEmpty(name) && hiddenProjects.Contains(name);
     }
 
     // 从全部工作日志中收集 {项目}，自动补齐项目列表；并记录每个项目最早出现的日期作为创建时间
@@ -3044,6 +3078,9 @@ public class WorkLogWidget : Form
     // 重命名项目：同标签，作用于当前日期记录 + 全部历史 md
     private void RenameProjectEverywhere(string oldName, string newName)
     {
+        // 隐藏标记要跟着项目名走，否则改名后该项目会在记录页"复活"
+        int hidIdx = hiddenProjects.IndexOf(oldName);
+        if (hidIdx >= 0) { hiddenProjects[hidIdx] = newName; SaveHiddenProjects(); }
         RefreshProjectBoxes();
         bool hit = false;
         foreach (var kv in projectBoxes)
@@ -3301,7 +3338,12 @@ public class WorkLogWidget : Form
         cb.BeginUpdate();
         cb.Items.Clear();
         cb.Items.Add("");
-        foreach (string pr in projects) cb.Items.Add(pr);
+        // 设为"不显示"的项目不进下拉框；但当前记录/计时器已选中的项目要保留，避免内容丢失
+        foreach (string pr in projects)
+        {
+            if (IsProjectHidden(pr) && pr != preserve) continue;
+            cb.Items.Add(pr);
+        }
         cb.Items.Add(NewProjectItem);
         // 已被删除但仍在使用中的项目临时保留，避免当前记录项目丢失
         if (!string.IsNullOrEmpty(preserve) && !cb.Items.Contains(preserve))
@@ -3442,6 +3484,72 @@ public class WorkLogWidget : Form
         lb.BorderStyle = BorderStyle.FixedSingle;
         for (int i = 0; i < projects.Count; i++) lb.Items.Add(projects[i]);
 
+        // "是否显示"：只控制该项目选不选进工作记录页的项目下拉，项目本身仍保留在这个列表里。
+        // 用"设为不显示/恢复显示"的动作按钮而不是勾选框，避免"勾选=显示"被点反。
+        Label stateLb = new Label();
+        stateLb.Bounds = new Rectangle(Ds(108), Ds(313), Ds(140), Ds(20));
+        stateLb.Font = slotFont;
+        stateLb.BackColor = Color.Transparent;
+        stateLb.TextAlign = ContentAlignment.MiddleLeft;
+        stateLb.UseCompatibleTextRendering = false;
+
+        Action syncVis = null;   // 选中项或隐藏状态变化后，刷新底部状态文字与按钮动作
+
+        Button toggleBtn = new Button();
+        toggleBtn.Bounds = new Rectangle(Ds(10), Ds(310), Ds(94), btnH);
+        toggleBtn.Text = "设为不显示";
+        toggleBtn.Enabled = false;   // 未选中项目时不可点
+        toggleBtn.Click += delegate
+        {
+            int i = lb.SelectedIndex;
+            if (i < 0 || i >= projects.Count) return;
+            string name = projects[i];
+            if (IsProjectHidden(name))
+            {
+                hiddenProjects.Remove(name);
+            }
+            else
+            {
+                // 今天已经用到它的时段会继续保留该项目（不能静默清空已写内容），先说明再确认
+                int used = CountProjectUsage(name);
+                if (used > 0 && MessageBox.Show(
+                        "今天有 " + used + " 个时段用了项目「" + name + "」。\r\n"
+                        + "设为不显示后它只会从下拉选项里消失，这些时段仍保留该项目，记录内容不受影响。\r\n\r\n是否继续？",
+                        "设为不显示", MessageBoxButtons.OKCancel, MessageBoxIcon.Information) != DialogResult.OK) return;
+                if (!hiddenProjects.Contains(name)) hiddenProjects.Add(name);
+            }
+            SaveHiddenProjects();
+            RefreshProjectBoxes();
+            lb.Invalidate();
+            syncVis();
+        };
+
+        Action syncVis = delegate
+        {
+            int i = lb.SelectedIndex;
+            if (i < 0 || i >= projects.Count)
+            {
+                stateLb.Text = "未选中项目";
+                stateLb.ForeColor = C_TextSub;
+                toggleBtn.Enabled = false;
+                toggleBtn.Text = "设为不显示";
+                return;
+            }
+            toggleBtn.Enabled = true;
+            if (IsProjectHidden(projects[i]))
+            {
+                stateLb.Text = "状态：已隐藏";
+                stateLb.ForeColor = C_Danger;
+                toggleBtn.Text = "恢复显示";
+            }
+            else
+            {
+                stateLb.Text = "状态：显示中";
+                stateLb.ForeColor = C_TextSub;
+                toggleBtn.Text = "设为不显示";
+            }
+        };
+
         // 自绘：左侧柔和色块 + 项目名，直观反映配色
         lb.DrawItem += delegate (object s, DrawItemEventArgs e)
         {
@@ -3449,14 +3557,17 @@ public class WorkLogWidget : Form
             if (e.Index >= 0 && e.Index < lb.Items.Count)
             {
                 string name = (string)lb.Items[e.Index];
+                bool hid = IsProjectHidden(name);
                 int ci = e.Index % 4;
                 Rectangle sw = new Rectangle(e.Bounds.X + 4, e.Bounds.Y + 4, Ds(36), e.Bounds.Height - 8);
                 using (GraphicsPath gp = RoundedRect(sw.X, sw.Y, sw.Width, sw.Height, 8))
                 using (SolidBrush b = new SolidBrush(TagBack[ci]))
                     e.Graphics.FillPath(b, gp);
-                TextRenderer.DrawText(e.Graphics, name, slotFont,
+                // 不显示的项目加后缀，一眼能看出哪些不会出现在工作记录页
+                string disp = hid ? name + "（不显示）" : name;
+                TextRenderer.DrawText(e.Graphics, disp, slotFont,
                     new Rectangle(sw.Right + 8, e.Bounds.Y, e.Bounds.Width - sw.Width - 16, e.Bounds.Height),
-                    (e.State & DrawItemState.Selected) == DrawItemState.Selected ? SystemColors.HighlightText : C_Text,
+                    (e.State & DrawItemState.Selected) == DrawItemState.Selected ? SystemColors.HighlightText : (hid ? C_TextSub : C_Text),
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
             }
         };
@@ -3522,6 +3633,7 @@ public class WorkLogWidget : Form
 
             projects.RemoveAt(lb.SelectedIndex);
             lb.Items.RemoveAt(lb.SelectedIndex);
+            if (hiddenProjects.Remove(v)) SaveHiddenProjects();
             SaveProjects();
             projDirty = true;
             if (opt == 0)
@@ -3587,6 +3699,7 @@ public class WorkLogWidget : Form
         lb.SelectedIndexChanged += delegate
         {
             if (lb.SelectedIndex >= 0) tb.Text = (string)lb.SelectedItem;
+            syncVis();
         };
 
         Button okBtn = new Button();
@@ -3601,6 +3714,8 @@ public class WorkLogWidget : Form
         dlg.Controls.Add(delBtn);
         dlg.Controls.Add(upBtn);
         dlg.Controls.Add(downBtn);
+        dlg.Controls.Add(toggleBtn);
+        dlg.Controls.Add(stateLb);
         dlg.Controls.Add(okBtn);
         dlg.CancelButton = okBtn;
 
